@@ -185,6 +185,11 @@ async def test_missing_or_rejected_credentials():
         ("https://old.reddit.com/r/Python/comments/1abcde/t/19rkmkzdscsw5/?context=3", ("1abcde", "Python", "19rkmkzdscsw5")),
         ("https://www.reddit.com/comments/a/old_post/", ("a", "", "")),
         ("https://www.reddit.com/gallery/1abcde", ("1abcde", "", "")),
+        ("https://www.reddit.com/r/comments/comments/1abcde/title/", ("1abcde", "comments", "")),
+        ("https://www.reddit.com/r/python/comments/1abcde//k123456/", ("1abcde", "python", "k123456")),
+        ("https://www.reddit.com/r/python/comments/1abcde/comment/k123456/", ("1abcde", "python", "k123456")),
+        ("https://www.reddit.com/u/alice/comments/1abcde/my_post/", ("1abcde", "", "")),
+        ("https://www.reddit.com/user/alice/comments/1abcde/my_post/", ("1abcde", "", "")),
     ],
 )
 def test_parse_reference(reference, expected):
@@ -199,7 +204,18 @@ def test_parse_reference_rejects(reference):
 
 
 def test_subreddit_names():
-    assert [subreddit_name(x) for x in ("python", "r/python", "/r/python/", "https://www.reddit.com/r/python/top")] == ["python"] * 4
+    assert [
+        subreddit_name(x)
+        for x in (
+            "python",
+            "r/python",
+            "R/python",
+            "/r/python/",
+            "https://www.reddit.com/r/python/top",
+            "https://www.Reddit.com/r/python?sort=top",
+            "https://old.reddit.com/r/python#frag",
+        )
+    ] == ["python"] * 7
     with pytest.raises(Fail):
         subreddit_name("no spaces!")
 
@@ -209,9 +225,13 @@ async def test_share_links_follow_reddit_redirects_only():
     share = "/r/python/s/AbC123xyz"
     api = Api({share: httpx.Response(302, headers={"location": "https://www.reddit.com/r/python/comments/1abcde/title/?share_id=x"})})
     r = make(api)
-    assert await r._resolve("https://www.reddit.com" + share) == ("1abcde", "python", "")
-    assert await r._resolve("https://www.reddit.com" + share) == ("1abcde", "python", "")
-    assert len(api.calls) == 1 and "authorization" not in api.calls[0].headers  # cached, unauthenticated
+    assert await r._resolve("https://www.reddit.com" + share + "?share_id=1") == ("1abcde", "python", "")
+    assert await r._resolve("https://www.reddit.com" + share + "?share_id=2") == ("1abcde", "python", "")
+    assert len(api.calls) == 1 and "authorization" not in api.calls[0].headers  # cached across tracking params, unauthenticated
+
+    user_share = "/u/alice/s/XyZ987"
+    api_u = Api({user_share: httpx.Response(302, headers={"location": "https://www.reddit.com/u/alice/comments/2bcdef/post/"})})
+    assert await make(api_u)._resolve("https://www.reddit.com" + user_share) == ("2bcdef", "", "")
 
     api = Api({share: httpx.Response(302, headers={"location": "https://evil.example/r/python/comments/1abcde/"})})
     await fails("INVALID_ARGUMENT", make(api)._resolve("https://www.reddit.com" + share))
@@ -371,6 +391,37 @@ async def test_long_post_body_pages_losslessly():
 
 
 @pytest.mark.asyncio
+async def test_listing_flair_hybrid_preview_and_case_insensitive_cache():
+    posts = [
+        t3("hyb1", title="Screenshot + notes", is_self=False, domain="i.redd.it", url="https://i.redd.it/a.png",
+           selftext="Here is **context** for the image.", link_flair_text="Solved"),
+    ]
+    api = Api({"/r/Python/hot": listing(posts), "/r/python/hot": listing(posts)})
+    r = make(api)
+    out = await r.subreddit("me", "Python", "hot", "day", 5, "")
+    lines = out.splitlines()
+    assert lines[0] == "1. hyb1 · r/python · [Solved] · 412↑ 87💬 · 3d · Screenshot + notes → i.redd.it"
+    assert lines[1] == "   Here is context for the image."
+    await r.subreddit("me", "python", "hot", "day", 5, "")
+    assert len(api.calls) == 1  # case-insensitive subreddit cache key
+
+
+@pytest.mark.asyncio
+async def test_crosspost_and_flair_in_post():
+    orig = t3("orig1", subreddit="homelab", selftext="Original setup details.",
+              gallery_data={"items": [{"media_id": "m1"}]},
+              media_metadata={"m1": {"e": "Image", "m": "image/png", "s": {}}})["data"]
+    xpost = t3("xp1", title="Crossposted", is_self=False, selftext="", link_flair_text="Guide",
+               url="https://www.reddit.com/r/homelab/comments/orig1/orig/", crosspost_parent_list=[orig])
+    r = make(Api({"/api/info": listing([xpost])}))
+    out = await r.post("me", "xp1")
+    title, meta, blank, body = out.split("\n", 3)
+    assert title == "Crossposted" and blank == ""
+    assert "[Guide]" in meta and "x-post r/homelab" in meta
+    assert "Original setup details." in body and "gallery: https://i.redd.it/m1.png" in body
+
+
+@pytest.mark.asyncio
 async def test_post_not_found():
     await fails("NOT_FOUND", make(Api({"/api/info": listing([])})).post("me", "zzz9"))
 
@@ -505,7 +556,7 @@ async def test_deep_threads_do_not_overflow():
 
 @pytest.mark.asyncio
 async def test_long_comment_body_gets_read_content_suffix():
-    long_body = "\n\n".join(f"Point {i}: " + "word " * 60 for i in range(6))
+    long_body = "\n\n".join(f"Point {i}: " + "word " * 60 for i in range(6)) + "\n\n    code_line(1)\n    code_line(2)"
     tree = [{"kind": "Listing", "data": {"children": [t3("p1", num_comments=1)]}}, listing([t1("c1", long_body)])]
     services = build_services(Api({"/comments/p1": tree}), **CREDS)
     line = (await Reddit(services).comments("me", "p1", 10, "", "top", "")).splitlines()[1]
@@ -515,9 +566,64 @@ async def test_long_comment_body_gets_read_content_suffix():
     assert len(inline) <= 500
     chunk = services.pages.read("me", match.group(1))
     head, rest = chunk.text.split("\n\n", 1)
-    assert head.startswith("https://www.reddit.com/r/python/comments/p1/_/c1/ · reddit · chars ") and head.endswith(" · end")
-    full = " / ".join(" ".join(p.split()) for p in long_body.split("\n\n"))
-    assert full.endswith(rest) and full[: len(full) - len(rest)].rstrip() == inline
+    assert head.startswith("https://www.reddit.com/r/python/comments/p1/_/c1/ · reddit · ") and " chars" in head
+    assert "Point 0: word" in rest and "\n\n    code_line(1)\n    code_line(2)" in rest
+
+
+@pytest.mark.asyncio
+async def test_comment_badges_continue_marker_empty_and_post_cache_warm():
+    deep_more = {"kind": "more", "data": {"id": "_", "name": "t1__", "children": [], "parent_id": "t1_c2", "depth": 2, "count": 0}}
+    tree = [
+        {"kind": "Listing", "data": {"children": [t3("p1", title="Warm me", selftext="Body text", num_comments=5)]}},
+        listing([
+            t1("c1", "OP answer", (t1("c2", "Mod note", (deep_more,), parent="t1_c1", distinguished="moderator"),), is_submitter=True),
+            t1("c3", "OP and mod", is_submitter=True, distinguished="moderator"),
+        ]),
+    ]
+    api = Api({"/comments/p1": tree})
+    r = make(api)
+    out = await r.comments("me", "p1", 25, "", "top", "")
+    lines = out.splitlines()
+    assert lines[1] == "- c1 u/uc1 [OP] 5↑ 2h: OP answer"
+    assert lines[2] == "  - c2 u/uc2 [mod] 5↑ 2h: Mod note"
+    assert lines[3] == "    - … more replies under c2 (use parent_id=c2)"
+    assert lines[4] == "- c3 u/uc3 [OP/mod] 5↑ 2h: OP and mod"
+    # Fetching post afterwards hits the cache warmed by _tree (no /api/info call)
+    post_out = await r.post("me", "p1")
+    assert post_out.startswith("Warm me\n") and "Body text" in post_out
+    assert api.paths() == ["/comments/p1"]
+
+    empty_tree = [{"kind": "Listing", "data": {"children": [t3("p2", num_comments=0)]}}, listing([])]
+    assert await make(Api({"/comments/p2": empty_tree})).comments("me", "p2", 10, "", "top", "") == "p2 · top · no comments"
+
+
+@pytest.mark.asyncio
+async def test_morechildren_depth_uses_upstream_depth_when_not_in_base():
+    tree = [
+        {"kind": "Listing", "data": {"children": [t3("p1", num_comments=4)]}},
+        listing([stub("top1", depth=0), stub("deep1", parent="t1_x", depth=2)]),
+    ]
+    # Returned thing "extra_deep" is not in base; its own data.depth=2 should be kept instead of min(base)=0.
+    more_things = [
+        t1("top1", "top", parent="t3_p1", depth=0),
+        t1("extra_deep", "nested", parent="t1_other", depth=2),
+    ]
+    api = Api({"/comments/p1": tree, "/api/morechildren": {"json": {"errors": [], "data": {"things": more_things}}}})
+    out = await make(api).comments("me", "p1", 10, "", "top", "")
+    assert "    - extra_deep u/uextra_deep 5↑ 2h re other: nested" in out.splitlines()
+
+
+@pytest.mark.asyncio
+async def test_redirect_loop_and_timeout_errors():
+    loop_api = Api({"/r/python/hot": httpx.Response(302, headers={"location": "https://oauth.reddit.com/r/python/hot"})})
+    err = await fails("UPSTREAM_ERROR", make(loop_api).subreddit("me", "python", "hot", "day", 5, ""))
+    assert "too many times" in err.message
+
+    def timeout_route(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow")
+
+    err2 = await fails("UPSTREAM_TIMEOUT", make(Api({"/r/python/hot": timeout_route})).subreddit("me", "python", "hot", "day", 5, ""))
+    assert "Reddit" in err2.message
 
 
 # --- errors -----------------------------------------------------------------------------------
@@ -572,10 +678,10 @@ async def test_long_comment_continues_through_read_content(make_client):
     long_body = "word " * 600
     tree = [{"kind": "Listing", "data": {"children": [t3("p1", num_comments=1)]}}, listing([t1("c1", long_body)])]
     async with make_client(Api({"/comments/p1": tree}), **CREDS) as (client, _):
-        text = (await client.call_tool("fetch_reddit_comments", {"reference": "p1"})).content[0].text
+        text = (await client.call_tool("fetch_reddit_comments", {"reference": "p1", "limit": 25})).content[0].text
         cursor = SUFFIX.search(text.splitlines()[1]).group(1)
         more_text = (await client.call_tool("read_content", {"cursor": cursor})).content[0].text
-    assert more_text.split("\n\n", 1)[1].rstrip().endswith("word") and " · end" in more_text.split("\n", 1)[0]
+    assert more_text.split("\n\n", 1)[1].rstrip().endswith("word") and " chars" in more_text.split("\n", 1)[0]
 
 
 # --- live -------------------------------------------------------------------------------------

@@ -24,12 +24,13 @@ from .errors import (
     RATE_LIMITED,
     UPSTREAM_BLOCKED,
     UPSTREAM_ERROR,
+    UPSTREAM_TIMEOUT,
     Fail,
     for_status,
 )
-from .pages import Doc
+from .pages import CONTENT, Doc
 from .services import Services
-from .text import ago, join, more, num, oneline, tidy, trunc
+from .text import ago, clip, join, more, num, oneline, tidy, trunc
 
 BASE = "https://oauth.reddit.com"
 WWW = "https://www.reddit.com"
@@ -38,6 +39,7 @@ TTL = 300  # upstream pages, posts, comment trees
 PAGE = 25  # upstream items per listing request
 BATCH = 30  # ids per /api/morechildren call
 EXPANSIONS = 3  # max upstream calls per tool call while filling a page
+MAX_COMMENTS_LIMIT = 25
 COMMENT_CHARS, INFO_CHARS = 500, 3000
 ID = re.compile(r"[a-z0-9]{1,20}", re.IGNORECASE)  # base36; comment ids reached 13 chars in 2026
 SUB = re.compile(r"[A-Za-z0-9_]{1,100}")
@@ -57,7 +59,8 @@ class Post(NamedTuple):
     title: str
     domain: str  # link posts only
     nsfw: bool
-    preview: str  # self posts only
+    preview: str  # selftext preview (self and hybrid posts)
+    flair: str = ""
 
 
 class Comment(NamedTuple):
@@ -66,10 +69,13 @@ class Comment(NamedTuple):
     author: str
     score: int
     created: float
-    body: str  # single-lined
+    body: str  # single-lined inline preview
     url: str
-    parent: str = ""  # set when the parent is not the row above (expanded replies)
+    parent: str = ""  # set when the parent is not the row above (expanded replies) or continuation parent
     gone: bool = False
+    badge: str = ""  # OP, mod, admin
+    markdown: str = ""  # cleaned markdown for full read_content expansion
+    more_marker: bool = False  # True for count=0 "continue this thread" stubs
 
 
 Node = tuple[str, dict, int, str]  # kind, data, depth, parent marker
@@ -98,9 +104,13 @@ def _parts(path: str) -> list[str]:
 def subreddit_name(value: str) -> str:
     """Accepts ``python``, ``r/python``, ``/r/python/`` or a subreddit URL."""
     name = value.strip()
-    if "reddit.com/" in name:
-        name = name.split("reddit.com/", 1)[1]
-    name = name.strip("/").removeprefix("r/").split("/")[0]
+    low = name.lower()
+    if "reddit.com/" in low:
+        name = name[low.index("reddit.com/") + len("reddit.com/"):]
+    name = name.split("?", 1)[0].split("#", 1)[0].strip("/")
+    if name.lower().startswith("r/"):
+        name = name[2:]
+    name = name.split("/", 1)[0]
     if not SUB.fullmatch(name):
         raise Fail(INVALID_ARGUMENT, "invalid subreddit name")
     return name
@@ -116,19 +126,26 @@ def parse_reference(reference: str) -> tuple[str, str, str]:
     host = (url.hostname or "").lower()
     if url.scheme not in ("http", "https") or not (_reddit_host(host) or host == "redd.it"):
         raise Fail(INVALID_ARGUMENT, "expected a Reddit post URL, redd.it link or post id")
-    parts = _parts(url.path)
+    trimmed = url.path.strip("/")
+    raw = trimmed.split("/") if trimmed else []
+    parts = [p for p in raw if p]
     pid = sub = cid = ""
     if host == "redd.it" and len(parts) == 1:
         pid = parts[0]
     elif len(parts) >= 2 and parts[0].lower() == "gallery":
         pid = parts[1]
-    elif "comments" in parts:
-        i = parts.index("comments")
-        pid = parts[i + 1] if i + 1 < len(parts) else ""
-        if i >= 2 and parts[i - 2].lower() == "r":
-            sub = subreddit_name(parts[i - 1])
-        if i + 3 < len(parts) and ID.fullmatch(parts[i + 3]):
-            cid = parts[i + 3].lower()
+    else:
+        i = -1
+        if len(raw) >= 4 and raw[0].lower() in ("r", "u", "user") and raw[2].lower() == "comments":
+            i = 2
+            if raw[0].lower() == "r":
+                sub = subreddit_name(raw[1])
+        elif len(raw) >= 2 and raw[0].lower() == "comments":
+            i = 0
+        if i >= 0:
+            pid = raw[i + 1] if i + 1 < len(raw) else ""
+            if i + 3 < len(raw) and ID.fullmatch(raw[i + 3]):
+                cid = raw[i + 3].lower()
     if not ID.fullmatch(pid):
         raise Fail(INVALID_ARGUMENT, "no post id in that Reddit URL")
     return pid.lower(), sub, cid
@@ -140,7 +157,7 @@ def _is_share(ref: str) -> bool:
     return (
         _reddit_host((url.hostname or "").lower())
         and len(parts) >= 4
-        and parts[0].lower() == "r"
+        and parts[0].lower() in ("r", "u", "user")
         and parts[2].lower() == "s"
     )
 
@@ -168,6 +185,7 @@ def _plain(text: str) -> str:
 def _post(d: dict) -> Post:
     is_self = bool(d.get("is_self"))
     domain = "" if is_self or str(d.get("domain", "")).startswith("self.") else d.get("domain") or ""
+    selftext = d.get("selftext") or ""
     return Post(
         id=d.get("id") or "",
         sub=d.get("subreddit") or "",
@@ -177,7 +195,8 @@ def _post(d: dict) -> Post:
         title=trunc(d.get("title"), 200),
         domain=domain,
         nsfw=bool(d.get("over_18")),
-        preview=trunc(_plain(d.get("selftext") or ""), 150) if is_self else "",
+        preview=trunc(_plain(selftext), 150) if selftext else "",
+        flair=trunc(d.get("link_flair_text"), 40),
     )
 
 
@@ -211,6 +230,19 @@ def _detail(d: dict) -> dict:
     link = "" if d.get("is_self") else _abs(d.get("url") or "")
     text = _md(d.get("selftext") or "")
     media = _media(d)
+    xpost_sub = ""
+    xposts = d.get("crosspost_parent_list") or []
+    if isinstance(xposts, list) and xposts and isinstance(xposts[0], dict):
+        orig = xposts[0]
+        xpost_sub = orig.get("subreddit") or ""
+        if not text:
+            text = _md(orig.get("selftext") or "")
+        if not media:
+            media = _media(orig)
+        if (not link or link == permalink or "/comments/" in link) and not orig.get("is_self"):
+            orig_url = _abs(orig.get("url") or "")
+            if orig_url and orig_url != _abs(orig.get("permalink") or ""):
+                link = orig_url
     if media:
         text = (text + "\n\n" if text else "") + "\n".join(media)
     return dict(
@@ -221,10 +253,24 @@ def _detail(d: dict) -> dict:
         comments=d.get("num_comments") or 0,
         created=d.get("created_utc") or 0,
         nsfw=bool(d.get("over_18")),
+        flair=trunc(d.get("link_flair_text"), 40),
+        xpost_sub=xpost_sub,
         permalink=permalink,
         link="" if link == permalink else link,
         text=text,
     )
+
+
+def _badge(d: dict) -> str:
+    tags = []
+    if d.get("is_submitter"):
+        tags.append("OP")
+    dist = (d.get("distinguished") or "").lower()
+    if dist == "moderator":
+        tags.append("mod")
+    elif dist == "admin":
+        tags.append("admin")
+    return "/".join(tags)
 
 
 def _flat(text: str) -> str:
@@ -246,6 +292,8 @@ def _comment(d: dict, depth: int, parent: str) -> Comment:
         url=_abs(d.get("permalink") or ""),
         parent=parent,
         gone=body.strip().lower() in GONE,
+        badge=_badge(d),
+        markdown=_md(body),
     )
 
 
@@ -283,7 +331,9 @@ def _order(things: list[dict], base: dict[str, int]) -> list[Node]:
     nodes: list[Node] = []
     for kind, data in roots:
         parent = str(data.get("parent_id") or "")
-        depth = base.get(data.get("id") or "", sibling.get(parent, default))
+        raw_depth = data.get("depth")
+        fallback = raw_depth if isinstance(raw_depth, int) and raw_depth >= 0 else default
+        depth = base.get(data.get("id") or "", sibling.get(parent, fallback))
         mark = parent[3:] if kind == "t1" and parent.startswith("t1_") else ""
         stack = [(kind, data, depth, mark)]
         while stack:
@@ -296,7 +346,8 @@ def _order(things: list[dict], base: dict[str, int]) -> list[Node]:
 
 def _select(nodes: list[Node]) -> tuple[tuple[Comment, ...], tuple[Stub, ...]]:
     """Rows to show plus unloaded ids. Drops stickied AutoModerator subtrees, ``more`` stubs
-    (their ids are kept) and deleted/removed comments without shown replies."""
+    (their ids are kept; ``count=0`` continuation stubs leave a branch hint) and
+    deleted/removed comments without shown replies."""
     rows: list[Comment] = []
     stubs: dict[str, int] = {}
     cut = -1
@@ -306,9 +357,15 @@ def _select(nodes: list[Node]) -> tuple[tuple[Comment, ...], tuple[Stub, ...]]:
                 continue
             cut = -1
         if kind == "more":
-            for cid in data.get("children") or []:
-                if ID.fullmatch(cid):
-                    stubs.setdefault(cid, depth)
+            children = data.get("children") or []
+            if children:
+                for cid in children:
+                    if ID.fullmatch(cid):
+                        stubs.setdefault(cid, depth)
+            elif data.get("count") == 0:
+                parent = str(data.get("parent_id") or "")
+                if parent.startswith("t1_") and ID.fullmatch(parent[3:]):
+                    rows.append(Comment("", depth, "", 0, 0, "", "", parent=parent[3:], more_marker=True))
         elif kind == "t1":
             if data.get("stickied") and data.get("author") == "AutoModerator":
                 cut = depth
@@ -351,8 +408,8 @@ def _status(response: httpx.Response, what: str) -> Fail:
     return for_status(code, "Reddit")
 
 
-def _clamp(limit: int) -> int:
-    return max(1, min(int(limit or 1), 10))
+def _clamp(limit: int, maximum: int = 10) -> int:
+    return max(1, min(int(limit or 1), maximum))
 
 
 def _start(kind: str, path: str, params: dict, what: str) -> dict:
@@ -360,7 +417,8 @@ def _start(kind: str, path: str, params: dict, what: str) -> dict:
 
 
 def _post_line(i: int, p: Post) -> str:
-    line = f"{i}. " + join(p.id, f"r/{p.sub}", f"{num(p.score)}↑ {num(p.comments)}💬", ago(p.created), p.title)
+    flair = f"[{p.flair}]" if p.flair else ""
+    line = f"{i}. " + join(p.id, f"r/{p.sub}", flair, f"{num(p.score)}↑ {num(p.comments)}💬", ago(p.created), p.title)
     if p.domain:
         line += f" → {p.domain}"
     if p.nsfw:
@@ -392,12 +450,17 @@ class Reddit:
         async with self._lock:
             if self._fresh(stale):
                 return self._token
-            r = await self.s.net.client("reddit").post(
-                TOKEN_URL,
-                auth=(cfg.reddit_client_id, cfg.reddit_client_secret),
-                data={"grant_type": "client_credentials"},
-                headers=self._ua,
-            )
+            try:
+                r = await self.s.net.client("reddit").post(
+                    TOKEN_URL,
+                    auth=(cfg.reddit_client_id, cfg.reddit_client_secret),
+                    data={"grant_type": "client_credentials"},
+                    headers=self._ua,
+                )
+            except httpx.TimeoutException:
+                raise Fail(UPSTREAM_TIMEOUT, "Reddit OAuth timed out") from None
+            except httpx.HTTPError:
+                raise Fail(UPSTREAM_ERROR, "Reddit OAuth connection failed") from None
             if r.status_code == 401:
                 raise Fail(NOT_CONFIGURED, "Reddit rejected REDDIT_CLIENT_ID/REDDIT_CLIENT_SECRET")
             if r.status_code != 200:
@@ -406,17 +469,27 @@ class Reddit:
             token = payload.get("access_token") if isinstance(payload, dict) else None
             if not token:
                 raise Fail(UPSTREAM_ERROR, "Reddit OAuth returned no token")
+            try:
+                ttl = int(float(payload.get("expires_in") or 3600))
+            except (TypeError, ValueError):
+                ttl = 3600
             self._token = token
-            self._expires = time.monotonic() + max(int(payload.get("expires_in") or 3600) - 60, 0)
+            self._expires = time.monotonic() + max(ttl - 60, 0)
             return token
 
     async def _get(self, path: str, params: dict[str, Any], what: str) -> Any:
         """Authenticated GET; retries once with a fresh token on 401."""
         client = self.s.net.client("reddit")
         url, query, stale = BASE + path, {**params, "raw_json": 1}, ""
+        r: httpx.Response | None = None
         for _ in range(4):
             token = await self._access_token(stale)
-            r = await client.get(url, params=query, headers={**self._ua, "Authorization": f"bearer {token}"})
+            try:
+                r = await client.get(url, params=query, headers={**self._ua, "Authorization": f"bearer {token}"})
+            except httpx.TimeoutException:
+                raise Fail(UPSTREAM_TIMEOUT, "Reddit request timed out") from None
+            except httpx.HTTPError:
+                raise Fail(UPSTREAM_ERROR, "Reddit connection failed") from None
             if r.status_code == 401 and not stale:
                 stale = token
                 continue
@@ -428,6 +501,9 @@ class Reddit:
             if target.hostname != "oauth.reddit.com":
                 raise Fail(UPSTREAM_ERROR, f"{what} redirected outside the API")
             url, query = target._replace(query="").geturl(), {**dict(parse_qsl(target.query)), "raw_json": 1}
+        assert r is not None
+        if r.is_redirect:
+            raise Fail(UPSTREAM_ERROR, f"{what} redirected too many times")
         if r.status_code != 200:
             raise _status(r, what)
         return _json(r)
@@ -439,7 +515,9 @@ class Reddit:
         if not ref:
             raise Fail(INVALID_ARGUMENT, "reference is required")
         if _is_share(ref):
-            return await self.s.cache.get_or_load("reddit:share:" + ref, 3600, lambda: self._share(ref))
+            u = _split(ref)
+            norm = f"{u.scheme}://{(u.hostname or '').lower()}{u.path.rstrip('/')}"
+            return await self.s.cache.get_or_load("reddit:share:" + norm, 3600, lambda: self._share(ref))
         return parse_reference(ref)
 
     async def _share(self, ref: str) -> tuple[str, str, str]:
@@ -447,12 +525,17 @@ class Reddit:
         url = _split(ref).geturl()
         client = self.s.net.client("reddit")
         for _ in range(5):
-            r = await client.get(url, headers=self._ua)
-            location = r.headers.get("location")
-            if not (r.is_redirect and location):
-                if r.status_code >= 400:
-                    raise _status(r, "Reddit share link")
-                break
+            try:
+                async with client.stream("GET", url, headers=self._ua) as r:
+                    location = r.headers.get("location")
+                    if not (r.is_redirect and location):
+                        if r.status_code >= 400:
+                            raise _status(r, "Reddit share link")
+                        break
+            except httpx.TimeoutException:
+                raise Fail(UPSTREAM_TIMEOUT, "Reddit share link timed out") from None
+            except httpx.HTTPError:
+                raise Fail(UPSTREAM_ERROR, "Reddit share link connection failed") from None
             url = urljoin(url, location)
             target = urlsplit(url)
             if target.scheme not in ("http", "https") or not _reddit_host((target.hostname or "").lower()):
@@ -495,7 +578,7 @@ class Reddit:
 
     async def _page(self, path: str, params: dict, after: str, what: str) -> tuple[tuple[Post, ...], str]:
         query = {**params, "limit": PAGE, **({"after": after} if after else {})}
-        key = "reddit:list:" + path + "?" + "&".join(f"{k}={v}" for k, v in sorted(query.items()))
+        key = "reddit:list:" + path.lower() + "?" + "&".join(f"{k}={v}" for k, v in sorted(query.items()))
 
         async def load() -> tuple[tuple[Post, ...], str]:
             data = await self._get(path, query, what)
@@ -538,6 +621,8 @@ class Reddit:
         title = d["title"] or pid
         meta = join(
             f"r/{d['sub']}",
+            f"[{d['flair']}]" if d.get("flair") else "",
+            f"x-post r/{d['xpost_sub']}" if d.get("xpost_sub") else "",
             f"u/{d['author']}",
             f"{num(d['score'])}↑",
             f"{num(d['comments'])}💬",
@@ -595,6 +680,8 @@ class Reddit:
         if not (isinstance(data, list) and len(data) == 2):
             raise Fail(UPSTREAM_ERROR, "unexpected Reddit comments response")
         post = (((data[0].get("data") or {}).get("children") or [{}])[0]).get("data") or {}
+        if post.get("id"):
+            self.s.cache.set(f"reddit:post:{pid}", _detail(post), TTL)
         rows, stubs = _select(_walk((data[1].get("data") or {}).get("children") or []))
         return int(post.get("num_comments") or 0), rows, stubs
 
@@ -612,14 +699,26 @@ class Reddit:
         return await self.s.cache.get_or_load(f"reddit:more:{pid}:{sort}:{ids}", TTL, load)
 
     def _line(self, owner: str, c: Comment) -> str:
-        body, suffix = self.s.pages.body(owner, f"reddit:comment:{c.id}", c.url, "reddit", c.body, COMMENT_CHARS)
-        head = " ".join(x for x in (f"- {c.id}", f"u/{c.author}", f"{num(c.score)}↑", ago(c.created)) if x)
+        if c.more_marker:
+            return f"{'  ' * c.depth}- … more replies under {c.parent} (use parent_id={c.parent})"
+        if len(c.body) <= COMMENT_CHARS:
+            body, suffix = c.body, None
+        else:
+            inline = clip(c.body, COMMENT_CHARS).rstrip()
+            key = f"reddit:comment:{c.id}"
+            doc = Doc(url=c.url, source="reddit", text=c.markdown or c.body)
+            self.s.pages.store(key, doc)
+            cursor = self.s.cursors.put(owner, CONTENT, (key, 0))
+            body = inline
+            suffix = f"[+{num(len(c.body) - len(inline))} chars: {cursor}]"
+        author = f"u/{c.author} [{c.badge}]" if c.badge else f"u/{c.author}"
+        head = " ".join(x for x in (f"- {c.id}", author, f"{num(c.score)}↑", ago(c.created)) if x)
         if c.parent:
             head += f" re {c.parent}"
         return f"{'  ' * c.depth}{head}: {body}" + (f" {suffix}" if suffix else "")
 
     async def comments(self, owner: str, reference: str, limit: int, cursor: str, sort: str, parent_id: str) -> str:
-        limit = _clamp(limit)
+        limit = _clamp(limit, MAX_COMMENTS_LIMIT)
         if cursor:
             state = self.s.cursors.get(owner, cursor, COMMENTS)
         else:
@@ -634,7 +733,7 @@ class Reddit:
                 raise Fail(NOT_FOUND, f"comment {focus} not found in post {pid}")
             state = dict(
                 post=pid, sort=sort, focus=focus, total=total, rows=tree, stubs=stubs,
-                seen=frozenset(c.id for c in tree), asked=frozenset(), n=0,
+                seen=frozenset(c.id for c in tree if c.id), asked=frozenset(), n=0,
             )
         rows, stubs = list(state["rows"]), list(state["stubs"])
         seen, asked = set(state["seen"]), set(state["asked"])
@@ -644,17 +743,21 @@ class Reddit:
             batch, stubs = stubs[:BATCH], stubs[BATCH:]
             asked.update(cid for cid, _ in batch)
             got, extra = await self._expand(state["post"], state["sort"], batch)
-            fresh = [c for c in got if c.id not in seen]
-            seen.update(c.id for c in fresh)
+            fresh = [c for c in got if not c.id or c.id not in seen]
+            seen.update(c.id for c in fresh if c.id)
             rows += fresh
             queued = {cid for cid, _ in stubs}
             stubs += [s for s in extra if s[0] not in seen and s[0] not in asked and s[0] not in queued]
             stubs.sort(key=lambda s: s[1])
         shown, rest, n = rows[:limit], rows[limit:], state["n"]
-        span = f"{n + 1}–{n + len(shown)}" if n and len(shown) > 1 else str(n + len(shown))
         focus = state["focus"]
-        lines = [join(state["post"], state["sort"], f"thread {focus}" if focus else "", f"{span} of {num(state['total'])} comments")]
-        lines += [self._line(owner, c) for c in shown]
+        if not shown:
+            label = "no more comments" if n else "no comments"
+            lines = [join(state["post"], state["sort"], f"thread {focus}" if focus else "", label)]
+        else:
+            span = f"{n + 1}–{n + len(shown)}" if n and len(shown) > 1 else str(n + len(shown))
+            lines = [join(state["post"], state["sort"], f"thread {focus}" if focus else "", f"{span} of {num(state['total'])} comments")]
+            lines += [self._line(owner, c) for c in shown]
         if rest or stubs:
             nxt = {**state, "rows": tuple(rest), "stubs": tuple(stubs), "seen": frozenset(seen), "asked": frozenset(asked), "n": n + len(shown)}
             lines.append(more(self.s.cursors.put(owner, COMMENTS, nxt)))
