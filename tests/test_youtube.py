@@ -447,6 +447,14 @@ async def test_comment_errors_map_to_codes(status, reason, code):
 
 
 @pytest.mark.asyncio
+async def test_api_non_json_200_is_upstream_error():
+    services = build_services(lambda r: httpx.Response(200, text="<html>oops</html>"), youtube_api_key="yk")
+    with pytest.raises(Fail) as exc:
+        await YouTube(services).comments("me", VID)
+    assert exc.value.code == "UPSTREAM_ERROR"
+
+
+@pytest.mark.asyncio
 async def test_comments_need_key_and_reference():
     with pytest.raises(Fail) as exc:
         await YouTube(build_services()).comments("me", VID)

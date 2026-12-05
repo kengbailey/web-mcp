@@ -272,6 +272,13 @@ async def test_mcp_tools_return_plain_text_and_page_by_cursor(make_client):
     assert len(up.calls) == 1 and up.payloads[0]["includeDomains"] == ["a.com"]
 
 
+@pytest.mark.asyncio
+async def test_exa_search_type_comes_from_settings():
+    up = Upstream()
+    await make(up, exa_search_type="auto").search("anon", "q", 5)
+    assert up.payloads[0]["type"] == "auto"
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.skipif(not os.getenv("EXA_API_KEY"), reason="EXA_API_KEY not set")

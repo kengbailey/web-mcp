@@ -31,6 +31,7 @@ def _proxy(name: str, inherit: str | None) -> str | None:
 @dataclass(frozen=True)
 class Settings:
     exa_api_key: str | None = None
+    exa_search_type: str = "fast"
     youtube_api_key: str | None = None
     reddit_client_id: str | None = None
     reddit_client_secret: str | None = None
@@ -52,6 +53,7 @@ class Settings:
         proxy = _env("PROXY_URL")
         return cls(
             exa_api_key=_env("EXA_API_KEY"),
+            exa_search_type=_env("EXA_SEARCH_TYPE", cls.exa_search_type),
             youtube_api_key=_env("YOUTUBE_API_KEY"),
             reddit_client_id=_env("REDDIT_CLIENT_ID"),
             reddit_client_secret=_env("REDDIT_CLIENT_SECRET"),
