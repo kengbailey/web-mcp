@@ -24,8 +24,8 @@ def register(mcp: FastMCP) -> None:
         query: str = "",
         limit: Limit = 5,
         cursor: str = "",
-        include_domains: list[str] = [],
-        exclude_domains: list[str] = [],
+        include_domains: tuple[str, ...] = (),
+        exclude_domains: tuple[str, ...] = (),
         start_published_date: str = "",
         end_published_date: str = "",
     ):

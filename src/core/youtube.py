@@ -26,6 +26,7 @@ from .errors import (
     TOO_LARGE,
     UNAVAILABLE,
     UPSTREAM_BLOCKED,
+    UPSTREAM_ERROR,
     Fail,
     for_status,
 )
@@ -339,7 +340,10 @@ class YouTube:
             if reason in _API_ERRORS:
                 raise Fail(*_API_ERRORS[reason])
             raise for_status(response.status_code, "YouTube API")
-        return response.json()
+        try:
+            return response.json()
+        except ValueError:
+            raise Fail(UPSTREAM_ERROR, "YouTube API returned invalid JSON") from None
 
     def _title(self, ident: str) -> str:
         cache = self.services.cache

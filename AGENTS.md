@@ -2,7 +2,7 @@
 
 ## Repository Overview
 Web MCP is a FastMCP server providing web search, page/PDF/forum reading, Reddit and YouTube tools.
-- **Stack:** Python 3.11+, FastMCP 4.1, Docker
+- **Stack:** Python 3.11+, FastMCP 4.2, Docker
 - **Entry point:** `src/server/delivery_server.py` (Dockerfile CMD); tools live in `src/server/tools/<area>.py`, logic in `src/core/`.
 - **Output contract:** every tool returns ONE compact text block (no structuredContent, no output schemas).
   Long text pages via `next: <cursor>` → `read_content`; listings via `more: <cursor>`. Errors are

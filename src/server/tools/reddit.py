@@ -10,6 +10,7 @@ from pydantic import Field
 from .common import owner, result, svc, tool
 
 Limit = Annotated[int, Field(ge=1, le=10)]
+CommentLimit = Annotated[int, Field(ge=1, le=25)]
 Period = Literal["hour", "day", "week", "month", "year", "all"]
 
 
@@ -57,7 +58,7 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def fetch_reddit_comments(
         reference: str = "",
-        limit: Limit = 10,
+        limit: CommentLimit = 10,
         cursor: str = "",
         sort: Literal["confidence", "top", "new", "controversial", "old", "qa"] = "top",
         parent_id: str = "",

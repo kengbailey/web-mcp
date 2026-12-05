@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 from datetime import datetime, timezone
 from typing import Any, Iterable, NamedTuple
@@ -27,7 +26,6 @@ from .youtube_ids import video_id, watch_url
 
 URL = "https://api.exa.ai/search"
 # "fast" measured ~2.4x quicker than "auto" (≈470 vs 1,120 ms) with the same top hits.
-SEARCH_TYPE = os.getenv("EXA_SEARCH_TYPE", "").strip() or "fast"
 NUM_RESULTS = 10  # same Exa price tier as fewer
 SNIPPET = 300
 MAX_BYTES = 1024 * 1024
@@ -64,7 +62,7 @@ class Exa:
         _check_limit(limit)
         if cursor:
             return self._page(owner, WEB, *self.services.cursors.get(owner, cursor, WEB), limit)
-        payload = _payload(query)
+        payload = _payload(query, self.services.settings.exa_search_type)
         for name, domains in (("includeDomains", include_domains), ("excludeDomains", exclude_domains)):
             if clean := _domains(domains):
                 payload[name] = clean
@@ -82,7 +80,7 @@ class Exa:
         _check_limit(limit)
         if cursor:
             return self._page(owner, VIDEO, *self.services.cursors.get(owner, cursor, VIDEO), limit)
-        payload = _payload(query) | {"includeDomains": VIDEO_DOMAINS}
+        payload = _payload(query, self.services.settings.exa_search_type) | {"includeDomains": VIDEO_DOMAINS}
         return self._page(owner, VIDEO, await self._rows(payload, video=True), 0, limit)
 
     def _page(self, owner: str, kind: str, rows: tuple[Row, ...], start: int, limit: int) -> str:
@@ -153,7 +151,7 @@ def _check_limit(limit: int) -> None:
         raise Fail(INVALID_ARGUMENT, "limit must be 1–10")
 
 
-def _payload(query: str) -> dict[str, Any]:
+def _payload(query: str, search_type: str = "fast") -> dict[str, Any]:
     query = oneline(query)
     if not query:
         raise Fail(INVALID_ARGUMENT, "query is required")
@@ -161,7 +159,7 @@ def _payload(query: str) -> dict[str, Any]:
         raise Fail(INVALID_ARGUMENT, "query must be at most 500 chars")
     return {
         "query": query,
-        "type": SEARCH_TYPE,
+        "type": search_type or "fast",
         "numResults": NUM_RESULTS,
         "contents": {"highlights": {"maxCharacters": SNIPPET}, "text": {"maxCharacters": SNIPPET}},
     }

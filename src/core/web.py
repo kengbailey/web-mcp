@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import ipaddress
 import json
 import logging
 import math
@@ -39,6 +38,7 @@ from .errors import (
     Fail,
     for_status,
 )
+from .net import is_public
 from .pages import CONTENT, DOC_TTL, Doc
 from .pdf import extract_pdf
 from .text import clip, join, oneline, tidy, trunc
@@ -134,22 +134,12 @@ async def _resolve(host: str, port: int) -> list[str]:
     return [info[4][0] for info in infos]
 
 
-def _is_public(address: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(address.split("%", 1)[0])
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return ip.is_global
-
-
 async def _check_addresses(host: str, port: int) -> None:
     try:
         addresses = await _resolve(host, port)
     except (OSError, UnicodeError, ValueError):
         raise Fail(UPSTREAM_ERROR, "URL hostname could not be resolved") from None
-    if not addresses or not all(_is_public(a) for a in addresses):
+    if not addresses or not all(is_public(a) for a in addresses):
         raise Fail(INVALID_ARGUMENT, "private, loopback and reserved addresses are not supported")
 
 

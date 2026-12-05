@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+from pathlib import Path
 
 from fastmcp import FastMCP
 from fastmcp.server.lifespan import lifespan
+from fastmcp.skills import Skill
+from fastmcp.skills.provider import SkillCatalogProvider
 
 from ..core.services import Services, install
 from .auth import build_auth
@@ -37,12 +40,29 @@ async def services_lifespan(server):
         await svc.aclose()
 
 
+SKILLS_DIR = Path(__file__).parent / "skills"
+
+
+def _skills_provider() -> SkillCatalogProvider | None:
+    if not SKILLS_DIR.is_dir():
+        return None
+    skills = [
+        Skill.from_directory(path)
+        for path in sorted(SKILLS_DIR.iterdir())
+        if path.is_dir() and (path / "SKILL.md").is_file()
+    ]
+    return SkillCatalogProvider(skills) if skills else None
+
+
+_providers = [p] if (p := _skills_provider()) is not None else []
+
 mcp = FastMCP(
     "Web MCP",
     instructions=INSTRUCTIONS,
     auth=build_auth(),
     lifespan=services_lifespan,
     middleware=[NoOutputSchemas()],
+    providers=_providers,
     mask_error_details=True,
 )
 
@@ -61,7 +81,7 @@ def main() -> None:
     # httpx logs full request URLs at INFO; keep provider URLs (and any query secrets) out of logs.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
-    mcp.run(transport=args.transport, host=args.host, port=args.port)
+    mcp.run(transport=args.transport, host=args.host, port=args.port, show_banner=False)
 
 
 if __name__ == "__main__":

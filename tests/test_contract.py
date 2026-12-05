@@ -61,3 +61,13 @@ def test_owner_is_stable_across_token_rotation(monkeypatch):
     assert common.owner() != no_sub  # no subject: never share across tokens
     monkeypatch.setattr(common, "get_access_token", lambda: None)
     assert common.owner() == "anon"
+
+
+@pytest.mark.asyncio
+async def test_web_research_skill_is_exposed_as_resource():
+    async with Client(mcp) as client:
+        resources = await client.list_resources()
+        uris = {str(r.uri) for r in resources}
+        assert "skill://web-research/SKILL.md" in uris
+        body = (await client.read_resource("skill://web-research/SKILL.md"))[0].text
+        assert "name: web-research" in body and "fetch_reddit_comments" in body
