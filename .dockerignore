@@ -39,6 +39,7 @@ Thumbs.db
 README.md
 LICENSE
 *.md
+!src/server/skills/**/*.md
 
 # Docker files (not needed in image)
 Dockerfile
