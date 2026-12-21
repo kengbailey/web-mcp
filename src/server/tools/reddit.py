@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Literal
 
 from fastmcp import FastMCP
-from pydantic import Field
 
 from .common import owner, result, svc, tool
 
-Limit = Annotated[int, Field(ge=1, le=10)]
-CommentLimit = Annotated[int, Field(ge=1, le=25)]
 Period = Literal["hour", "day", "week", "month", "year", "all"]
 
 
@@ -23,27 +20,25 @@ def _reddit():
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def search_reddit(
-        query: str = "",
+        query: str,
         subreddit: str = "",
-        limit: Limit = 5,
-        cursor: str = "",
+        limit: int = 5,
         match: Literal["all", "title"] = "all",
         sort: Literal["relevance", "hot", "top", "new", "comments"] = "relevance",
         time_filter: Period = "all",
     ):
-        """Find Reddit posts, optionally within one subreddit. Rows show id, score, comments, age, title. cursor reuses the saved query."""
-        return result(await _reddit().search(owner(), query, subreddit, limit, cursor, match, sort, time_filter))
+        """Find Reddit posts, optionally within one subreddit. Rows show id, score, comments, age, title. Pass more: cursor to read_content."""
+        return result(await _reddit().search(owner(), query, subreddit, limit, "", match, sort, time_filter))
 
     @tool(mcp)
     async def fetch_subreddit(
-        subreddit: str = "",
+        subreddit: str,
         sort: Literal["hot", "new", "top", "rising", "controversial"] = "hot",
         time_filter: Period = "day",
-        limit: Limit = 5,
-        cursor: str = "",
+        limit: int = 5,
     ):
-        """List a subreddit's posts. time_filter applies to top/controversial. cursor reuses saved settings."""
-        return result(await _reddit().subreddit(owner(), subreddit, sort, time_filter, limit, cursor))
+        """List a subreddit's posts. time_filter applies to top/controversial. Pass more: cursor to read_content."""
+        return result(await _reddit().subreddit(owner(), subreddit, sort, time_filter, limit, ""))
 
     @tool(mcp)
     async def fetch_subreddit_info(subreddit: str):
@@ -57,11 +52,10 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def fetch_reddit_comments(
-        reference: str = "",
-        limit: CommentLimit = 10,
-        cursor: str = "",
+        reference: str,
+        limit: int = 10,
         sort: Literal["confidence", "top", "new", "controversial", "old", "qa"] = "top",
         parent_id: str = "",
     ):
-        """Reddit comments as an indented tree. parent_id focuses one thread. cursor continues."""
-        return result(await _reddit().comments(owner(), reference, limit, cursor, sort, parent_id))
+        """Reddit comments as an indented tree (limit 1-25). parent_id focuses one thread. Pass more: cursor to read_content."""
+        return result(await _reddit().comments(owner(), reference, limit, "", sort, parent_id))

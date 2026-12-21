@@ -14,18 +14,21 @@ Follow these patterns to get high signal with minimal token spend and round trip
 
 ## 1. Web Search, Pages, PDFs & Forums
 
-1. **Discover with `search`:** Use `include_domains`, `exclude_domains`, and ISO-8601
-   `start_published_date` / `end_published_date` to narrow noise. Each search caches 10 hits
-   for 10 minutes; pass `more: <cursor>` back to `search` before issuing a new query.
+1. **Discover with `search`:** Use `include_domains`, `exclude_domains`, and
+   `start_published_date` / `end_published_date` (`YYYY-MM-DD` or full ISO-8601) to narrow
+   noise. Each search caches 10 hits for 10 minutes; pass `more: <cursor>` to `read_content`
+   before issuing a new query.
 2. **Triage before reading whole pages:**
    - Call `fetch_content(url, mode="outline")` to inspect headings on long docs/PDFs.
    - Call `fetch_content(url, mode="excerpts", query="...")` to pull BM25-ranked paragraphs.
-   - Switching between `content`, `outline`, and `excerpts` reuses the 15-minute cached
+   - Switching between `content`, `outline`, and `excerpts` reuses the 60-minute cached
      extraction with zero refetch.
 3. **Keep `links=false` by default:** Only set `links=true` when you specifically need
    outbound URLs to follow.
-4. **Forums (XenForo / XDA):** Posts render compactly with quoted replies collapsed.
-   Follow `next:` or `next page:` with `read_content(cursor)` to continue across thread pages.
+4. **Forums (XenForo / XDA):** Thread pages (`/t/...`), forum pages (`/f/...`), and
+   category listings (`/c/...`) render compactly with inline thread/subforum URLs and
+   collapsed quotes. Use `mode="excerpts"` on large category pages to jump straight to a
+   device subforum, and follow `next:` or `next page:` with `read_content(cursor)`.
 
 ## 2. Reddit Research
 
@@ -53,19 +56,16 @@ Follow these patterns to get high signal with minimal token spend and round trip
 1. **Check metadata first:** Call `fetch_youtube_content` before `fetch_youtube_transcript`
    to verify duration, live status, and whether chapters or links in the description already
    answer the question.
-2. **Keep transcripts lean and fast:**
-   - Pass `timestamps=false` if you don't need `[m:ss]` citations.
-   - Pass `fallback_to_stt=false` when you want fast captions only (STT can take up to
-     several minutes on long videos; `source="stt"` forces STT when auto-captions are poor).
-3. **Filter comments:** Use `fetch_youtube_comments(query="...")` to search within comments
-   and `parent_id` to read replies to a specific comment.
+2. **Transcripts run locally via speech-to-text:** `fetch_youtube_transcript` downloads
+   audio and transcribes it directly (never YouTube captions). Pass `timestamps=false` if
+   you don't need `[m:ss]` markers.
+3. **Filter comments:** Use `fetch_youtube_comments(reference, query="...")` to search
+   within comments and `parent_id` to read replies to a specific comment.
 
 ## 4. Paging & Error Handling
 
-- **`next: <cursor>` / `next page: <cursor>` / `[+N chars: <cursor>]`:** Always pass to
-  `read_content(cursor)` (optionally overriding `max_chars`, 500–20,000).
-- **`more: <cursor>`:** Pass back to the *same* listing/comment tool (`cursor` alone is
-  enough; saved query/filters are reused).
-- **`ERROR CURSOR_EXPIRED`:** Cursors live 15 minutes (process-local); re-run the original call.
+- **Any cursor (`next:`, `next page:`, `more:`, `[+N chars: <cursor>]`):** Always pass to
+  `read_content(cursor)` (optionally overriding `max_chars`, clamped to 500–20,000).
+- **`ERROR CURSOR_EXPIRED`:** Cursors live 60 minutes (process-local); re-run the original call.
 - **`ERROR NOT_CONFIGURED`:** That provider key isn't set; fall back to another tool (e.g.,
   `search` with `include_domains=["reddit.com"]` if Reddit OAuth is unavailable).

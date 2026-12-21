@@ -11,7 +11,6 @@ playwright>=1.64
 
 # YouTube
 yt-dlp[default]==2026.11.23
-youtube-transcript-api>=1.2.4
 
 # Testing
 pytest>=8.0.0

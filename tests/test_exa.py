@@ -187,14 +187,14 @@ async def test_timeout_and_connection_errors():
 @pytest.mark.parametrize("args", [
     dict(query=" "),
     dict(query="x" * 501),
-    dict(query="q", limit=0),
-    dict(query="q", limit=11),
+    dict(query="q", limit=True),
     dict(query="q", include_domains=["https://example.org"]),
     dict(query="q", exclude_domains=["exa mple.org"]),
     dict(query="q", include_domains=[" example.org"]),
     dict(query="q", include_domains=[f"d{i}.com" for i in range(21)]),
     dict(query="q", start_published_date="yesterday"),
-    dict(query="q", start_published_date="2026-01-01"),  # no timezone
+    dict(query="q", start_published_date="2026-02-30"),
+    dict(query="q", start_published_date="2026-01-02", end_published_date="2026-01-01"),
     dict(query="q", start_published_date="2026-01-02T00:00:00Z", end_published_date="2026-01-01T00:00:00Z"),
 ])
 async def test_validation_happens_before_any_request(args):
@@ -202,6 +202,20 @@ async def test_validation_happens_before_any_request(args):
     args.setdefault("limit", 5)
     err = await fail(exa.search("anon", **args))
     assert err.code == "INVALID_ARGUMENT"
+
+
+@pytest.mark.asyncio
+async def test_date_only_naive_dates_and_limit_clamping():
+    up = Upstream()
+    exa = make(up)
+    low = await exa.search("anon", "q", limit=0, start_published_date="2026-07-01", end_published_date="2026-12-17")
+    assert len([line for line in low.splitlines() if line[:1].isdigit()]) == 1
+    assert up.payloads[0]["startPublishedDate"] == "2026-07-01T00:00:00.000Z"
+    assert up.payloads[0]["endPublishedDate"] == "2026-12-17T23:59:59.999Z"
+
+    high = await exa.search("anon", "q2", limit=50, start_published_date="2026-07-01T12:30:00")
+    assert len([line for line in high.splitlines() if line[:1].isdigit()]) == 10
+    assert up.payloads[1]["startPublishedDate"] == "2026-07-01T12:30:00.000Z"
 
 
 @pytest.mark.asyncio
@@ -263,12 +277,10 @@ async def test_mcp_tools_return_plain_text_and_page_by_cursor(make_client):
         text = first.content[0].text
         assert text.startswith("1. Result 1 — https://site1.example/post/1 (2026-09-01)\n   Highlight 1.")
         cursor = text.splitlines()[-1].removeprefix("more: ")
-        second = await client.call_tool("search", {"cursor": cursor, "limit": 6})
+        second = await client.call_tool("read_content", {"cursor": cursor})
         assert second.content[0].text.startswith("7. ") and "more:" not in second.content[0].text
-        bad = await client.call_tool("search_videos", {"cursor": cursor}, raise_on_error=False)
-        assert bad.is_error and bad.content[0].text.startswith("ERROR INVALID_ARGUMENT: ")
-        empty = await client.call_tool("search", {}, raise_on_error=False)
-        assert empty.content[0].text == "ERROR INVALID_ARGUMENT: query is required"
+        empty = await client.call_tool("search", {"query": "   "}, raise_on_error=False)
+        assert empty.is_error and empty.content[0].text == "ERROR INVALID_ARGUMENT: query is required"
     assert len(up.calls) == 1 and up.payloads[0]["includeDomains"] == ["a.com"]
 
 

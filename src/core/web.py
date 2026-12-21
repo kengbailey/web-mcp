@@ -339,6 +339,8 @@ def _forum(html: str, url: str, links: bool) -> Doc | None:
     except ImportError:
         return None
     try:
+        if hasattr(xenforo, "parse"):
+            return xenforo.parse(html, url, links)
         if xenforo.is_thread(html):
             return xenforo.parse_thread(html, url, links)
     except Exception:
@@ -511,10 +513,14 @@ class Web:
 
     # -- tool entry points
 
+    def _budget(self, max_chars: int) -> int:
+        return max(500, min(int(max_chars or self.s.settings.default_max_chars), 20000))
+
     async def fetch(
         self, owner: str, url: str, max_chars: int = 8000, mode: str = "content", query: str = "", links: bool = False
     ) -> str:
         url = url.strip()
+        budget = self._budget(max_chars)
         if mode not in MODES:
             raise Fail(INVALID_ARGUMENT, "mode must be content, outline or excerpts")
         if mode == "excerpts" and not query.strip():
@@ -522,11 +528,12 @@ class Web:
         key = _doc_key(url, links)
         doc = await self._doc(key, url, links)
         if mode != "content":
-            key, doc = self._view(key, doc, mode, query.strip(), max_chars)
-        return self.s.pages.page(owner, key, doc, 0, max_chars).text
+            key, doc = self._view(key, doc, mode, query.strip(), budget)
+        return self.s.pages.page(owner, key, doc, 0, budget).text
 
     async def read(self, owner: str, cursor: str, max_chars: int = 8000) -> str:
-        chunk = self.s.pages.read(owner, cursor, max_chars)
+        budget = self._budget(max_chars)
+        chunk = self.s.pages.read(owner, cursor, budget)
         doc = chunk.exhausted_doc
         if doc is None:
             return chunk.text
@@ -534,7 +541,7 @@ class Web:
         links = key.startswith(f"{KEY}1:")
         next_key = _doc_key(doc.next_url, links)
         nxt = await self._doc(next_key, doc.next_url, links)
-        return self.s.pages.page(owner, next_key, nxt, 0, max_chars).text
+        return self.s.pages.page(owner, next_key, nxt, 0, budget).text
 
     async def prewarm(self) -> None:
         try:

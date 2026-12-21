@@ -10,15 +10,15 @@ anything longer; there are no output schemas, so the tool catalog stays small on
 |---|---|
 | `search` | Exa web search: titles, URLs, query-relevant highlights; domain/date filters |
 | `search_videos` | Exa YouTube search |
-| `fetch_content` | Page, PDF or forum thread as compact markdown; `outline`/`excerpts` views; `links=true` |
-| `read_content` | Continue any long text from its `next:` cursor (no refetch) |
+| `fetch_content` | Page, PDF or forum thread/listing as compact markdown; `outline`/`excerpts` views; `links=true` |
+| `read_content` | Continue any long text, forum page, search listing or comment thread from its `next:` / `more:` cursor (no refetch) |
 | `search_reddit` | Reddit post search, optional subreddit/title scoping |
 | `fetch_subreddit` | Subreddit listing |
 | `fetch_subreddit_info` | Community description and activity |
 | `fetch_reddit_post` | Post metadata and body, no comments |
 | `fetch_reddit_comments` | Indented comment tree; `parent_id` focuses a thread |
 | `fetch_youtube_content` | Video metadata and description |
-| `fetch_youtube_transcript` | Timestamped paragraphs: captions first, speech-to-text fallback |
+| `fetch_youtube_transcript` | Speech-to-text transcript as paragraphs (via configured STT endpoint) |
 | `fetch_youtube_comments` | Comments and replies (needs `YOUTUBE_API_KEY`) |
 
 Output format, paging, caches and limits: [doc/v3.md](doc/v3.md). Measurements:

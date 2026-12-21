@@ -51,6 +51,8 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         proxy = _env("PROXY_URL")
+        stt_model = _env("STT_MODEL", cls.stt_model)
+        default_fallback = cls.stt_fallback_model if stt_model == cls.stt_model else stt_model
         return cls(
             exa_api_key=_env("EXA_API_KEY"),
             exa_search_type=_env("EXA_SEARCH_TYPE", cls.exa_search_type),
@@ -64,8 +66,8 @@ class Settings:
             # YouTube bot-checks datacenter/VPN IPs; it inherits unless overridden.
             youtube_proxy_url=_proxy("YOUTUBE_PROXY_URL", proxy),
             stt_endpoint=_env("STT_ENDPOINT", cls.stt_endpoint).rstrip("/"),
-            stt_model=_env("STT_MODEL", cls.stt_model),
-            stt_fallback_model=_env("STT_FALLBACK_MODEL", cls.stt_fallback_model),
+            stt_model=stt_model,
+            stt_fallback_model=_env("STT_FALLBACK_MODEL", default_fallback),
             stt_api_key=_env("STT_API_KEY") or _env("OPENROUTER_API_KEY"),
             stt_max_seconds=_int("STT_MAX_SECONDS", cls.stt_max_seconds),
             default_max_chars=min(max(_int("DEFAULT_MAX_CHARS", 8000), 500), 20000),

@@ -18,6 +18,7 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -124,7 +125,12 @@ def audio_language(info: dict, language: str = "") -> str:
 
 
 def model_for(settings: Any, language: str) -> str:
-    return settings.stt_model if not language or language in PARAKEET else settings.stt_fallback_model
+    return settings.stt_model if not language or language in PARAKEET else (settings.stt_fallback_model or settings.stt_model)
+
+
+def needs_api_key(endpoint: str) -> bool:
+    host = (urlsplit(endpoint).hostname or "").lower()
+    return host in ("openrouter.ai", "api.openai.com", "api.groq.com") or host.endswith(".openrouter.ai")
 
 
 async def report(progress: Progress, value: float, message: str) -> None:
@@ -230,13 +236,15 @@ async def _request(services: Any, path: Path, model: str, language: str) -> tupl
     name, mime = _UPLOAD.get(path.suffix.lower(), ("audio" + path.suffix, "application/octet-stream"))
     data = {"model": model, "response_format": "verbose_json", **({"language": language} if language else {})}
 
+    headers = {"Authorization": f"Bearer {s.stt_api_key}"} if s.stt_api_key else {}
+
     async def post() -> httpx.Response:
         with path.open("rb") as handle:
             return await services.net.client("api").post(
                 f"{s.stt_endpoint}/audio/transcriptions",
                 data=data,
                 files={"file": (name, handle, mime)},
-                headers={"Authorization": f"Bearer {s.stt_api_key}"},
+                headers=headers,
                 timeout=REQUEST_TIMEOUT,
             )
 
@@ -259,7 +267,8 @@ async def _request(services: Any, path: Path, model: str, language: str) -> tupl
         text = (segment.get("text") or "").strip() if isinstance(segment, dict) else ""
         if text:
             cues.append((float(segment.get("start") or 0), text))
-    duration = float(body.get("duration") or usage.get("seconds") or 0)
+    timing = body.get("timing") or {}
+    duration = float(body.get("duration") or usage.get("seconds") or (timing.get("audio_duration_ms") or 0) / 1000)
     return (body.get("text") or "").strip(), cues, duration
 
 
@@ -288,7 +297,7 @@ async def _transcribe_parts(services: Any, parts: list[Path], model: str, langua
 async def transcribe(services: Any, info: dict, language: str, progress: Progress) -> tuple[str, str, list[Cue]]:
     """Transcribe a video's audio; returns (text, model, timed cues across all parts)."""
     s = services.settings
-    if not s.stt_api_key:
+    if needs_api_key(s.stt_endpoint) and not s.stt_api_key:
         raise Fail(NOT_CONFIGURED, "STT_API_KEY is required for speech-to-text")
     if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
         raise Fail(UNSUPPORTED_CONTENT, "live streams cannot be transcribed")

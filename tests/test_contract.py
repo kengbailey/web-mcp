@@ -30,6 +30,7 @@ async def test_catalog_is_small_stable_and_schema_free():
         assert "outputSchema" not in t, t["name"]
         assert len(t["description"]) <= 220, t["name"]
         assert t["annotations"]["readOnlyHint"] is True
+        assert t["inputSchema"].get("required"), f"{t['name']} must declare a required primary argument"
 
 
 @pytest.mark.asyncio
@@ -71,3 +72,20 @@ async def test_web_research_skill_is_exposed_as_resource():
         assert "skill://web-research/SKILL.md" in uris
         body = (await client.read_resource("skill://web-research/SKILL.md"))[0].text
         assert "name: web-research" in body and "fetch_reddit_comments" in body
+
+
+@pytest.mark.asyncio
+async def test_read_content_routes_reddit_more_cursor_and_clamps_bounds(make_client):
+    from tests.test_reddit import Api, CREDS, listing, t3
+
+    posts = [t3(f"p{i}") for i in range(12)]
+    api = Api({"/r/python/hot": listing(posts)})
+    async with make_client(api, **CREDS) as (client, _):
+        first = await client.call_tool("fetch_subreddit", {"subreddit": "python", "limit": 99})
+        assert not first.is_error
+        lines = first.content[0].text.splitlines()
+        assert len([x for x in lines if x[:1].isdigit()]) == 10  # clamped from 99
+        cursor = lines[-1].removeprefix("more: ")
+        # Out-of-bounds max_chars clamps cleanly instead of failing Pydantic validation
+        nxt = await client.call_tool("read_content", {"cursor": cursor, "max_chars": 99999})
+        assert not nxt.is_error and "11. p10 " in nxt.content[0].text and "12. p11 " in nxt.content[0].text

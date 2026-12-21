@@ -112,7 +112,7 @@ class CursorStore:
     lives in the TTLCache and is referenced by key, never copied per chunk.
     """
 
-    def __init__(self, ttl: float = 900, max_entries: int = 20000, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, ttl: float = 3600, max_entries: int = 20000, clock: Callable[[], float] = time.monotonic):
         self.ttl, self.max_entries = ttl, max_entries
         self._clock = clock
         self._entries: OrderedDict[str, tuple[float, str, str, Any]] = OrderedDict()

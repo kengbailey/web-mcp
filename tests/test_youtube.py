@@ -20,12 +20,11 @@ from src.core.errors import (
     UNAVAILABLE,
     Fail,
 )
-from src.core.youtube import YouTube, clock, paragraphs, pick_track, render, stt_paragraphs
+from src.core.youtube import YouTube, clock, paragraphs, render, stt_paragraphs
 from tests.conftest import build_services
 
 VID = "dQw4w9WgXcQ"
 WATCH = f"https://www.youtube.com/watch?v={VID}"
-CAPS = f"https://www.youtube.com/api/timedtext?v={VID}&fmt=json3"
 
 
 def make_info(**extra) -> dict:
@@ -41,20 +40,10 @@ def make_info(**extra) -> dict:
         "description": "The official video.",
         "language": "en",
         "live_status": "not_live",
-        "subtitles": {},
-        "automatic_captions": {
-            "en-orig": [{"ext": "json3", "url": CAPS + "&lang=en"}],
-            "en": [{"ext": "json3", "url": CAPS + "&lang=en"}],
-            "fr": [{"ext": "json3", "url": CAPS + "&lang=en&tlang=fr"}],
-        },
+        "automatic_captions": {"en-orig": []},
     }
     info.update(extra)
     return info
-
-
-def json3(fragments: list[tuple[float, str]]) -> dict:
-    return {"events": [{"tStartMs": int(s * 1000), "segs": [{"utf8": t}]} for s, t in fragments]
-            + [{"tStartMs": 0, "aAppend": 1, "segs": [{"utf8": "\n"}]}]}
 
 
 SPEECH = [(i * 3.0, f"sentence number {i} is here.") for i in range(60)]  # 3 minutes
@@ -62,9 +51,9 @@ SPEECH = [(i * 3.0, f"sentence number {i} is here.") for i in range(60)]  # 3 mi
 
 @pytest.fixture
 def stubs(monkeypatch):
-    """Stub the two blocking upstreams (yt-dlp extraction, youtube-transcript-api)."""
-    calls = {"info": 0, "api": 0, "stt": 0}
-    state: dict = {"info": make_info(), "api": None, "stt": ("Hello there. " * 80, "nvidia/parakeet-tdt-0.6b-v3", [])}
+    """Stub yt-dlp extraction and STT transcription."""
+    calls = {"info": 0, "stt": 0}
+    state: dict = {"info": make_info(), "stt": ("Hello there. " * 80, "parakeet", [])}
 
     def extract(ident, proxy):
         calls["info"] += 1
@@ -72,38 +61,13 @@ def stubs(monkeypatch):
             raise state["info"]
         return copy.deepcopy(state["info"])
 
-    def api(ident, lang, proxy):
-        calls["api"] += 1
-        if isinstance(state["api"], BaseException):
-            raise state["api"]
-        return state["api"]
-
     async def transcribe(services, info, language, progress):
         calls["stt"] += 1
         return state["stt"]
 
     monkeypatch.setattr(youtube, "extract_info", extract)
-    monkeypatch.setattr(youtube, "fetch_api_transcript", api)
     monkeypatch.setattr(youtube.stt, "transcribe", transcribe)
     return calls, state
-
-
-def caption_server(fragments=SPEECH, status: int = 200):
-    hits: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        hits.append(str(request.url))
-        if request.url.host == "www.youtube.com" and request.url.path == "/api/timedtext":
-            return httpx.Response(status, json=json3(fragments)) if status == 200 else httpx.Response(status)
-        return httpx.Response(404)
-
-    return handler, hits
-
-
-def blocked() -> Exception:
-    from youtube_transcript_api import RequestBlocked
-
-    return RequestBlocked(VID)
 
 
 # ---- formatting ------------------------------------------------------------------------------
@@ -165,110 +129,40 @@ def test_stt_text_becomes_untimed_600_char_paragraphs():
     assert len(run) > 3 and all(len(p) <= 1200 for p in run)
 
 
-def test_pick_track_prefers_manual_original_and_flags_translations():
-    info = make_info(subtitles={"en-GB": [{"ext": "json3", "url": CAPS + "&m=1"}],
-                                "live_chat": [{"ext": "json3", "url": "x"}]})
-    assert pick_track(info, "")[1:] == ("captions", "en-GB", False)
-    assert pick_track(info, "en")[1:] == ("captions", "en-GB", False)
-    assert pick_track(info, "fr")[1:] == ("auto-captions", "fr", True)
-    assert pick_track(info, "de") is None
-    auto_only = make_info(language=None)
-    assert pick_track(auto_only, "")[1:] == ("auto-captions", "en", False)  # from the -orig track
-    manual_only = make_info(language=None, automatic_captions={}, subtitles={"es": [{"ext": "json3", "url": "u"}]})
-    assert pick_track(manual_only, "")[1:] == ("captions", "es", False)
-
-
-def test_transcript_api_picks_manual_original_then_translation():
-    def tr(code, generated, translations=()):
-        return SimpleNamespace(
-            language_code=code, is_generated=generated,
-            translation_languages=[SimpleNamespace(language_code=c) for c in translations],
-            translate=lambda c: f"{code}->{c}",
-        )
-
-    listing = [tr("de", False, ["fr"]), tr("en", False), tr("en", True, ["fr"])]
-    assert youtube._pick_api(listing, "")[0].language_code == "en"
-    assert youtube._pick_api(listing, "")[0].is_generated is False
-    assert youtube._pick_api(listing, "de")[0].language_code == "de"
-    assert youtube._pick_api(listing, "fr") == ("de->fr", True)
-    assert youtube._pick_api(listing, "ja") == (None, False)
-    assert youtube._pick_api([tr("ja", False)], "")[0].language_code == "ja"
-
-
-# ---- transcript flow -----------------------------------------------------------------------
+# ---- transcript flow (STT only) ------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_fallback_order_api_blocked_then_json3_then_stt(stubs):
+async def test_transcript_always_uses_stt_and_caches_timestamps(stubs):
     calls, state = stubs
-    state["api"] = blocked()
-    handler, hits = caption_server()
-    services = build_services(handler, stt_api_key="k")
-    yt = YouTube(services)
+    state["stt"] = (" ".join(t for _, t in SPEECH), "parakeet", SPEECH)
+    yt = YouTube(build_services(stt_endpoint="http://192.168.1.126:9292/v1", stt_model="parakeet"))
 
-    out = await yt.transcript("me", VID)
-    head, body = out.split("\n\n", 1)
-    size = len(render(paragraphs(SPEECH), True))
-    assert head == f"Never Gonna Give You Up · {WATCH} · auto-captions · en · {size} chars"
-    assert body.startswith("[0:00] sentence number 0")
-    assert services.hosts.get(youtube.API_BLOCK) == "blocked"
-    assert calls == {"info": 1, "api": 1, "stt": 0}
-
-    # Another language: the blocked fast path is skipped; json3 reuses the cached info.
-    out = await yt.transcript("me", VID, language="fr")
-    assert " · auto-captions · fr · translated · " in out.split("\n", 1)[0]
-    assert calls == {"info": 1, "api": 1, "stt": 0}
-    assert "tlang=fr" in hits[-1]
-
-    # No usable captions: STT fallback, untimed paragraphs.
-    state["info"] = make_info(id="aaaaaaaaaaa", automatic_captions={})
-    out = await yt.transcript("me", "aaaaaaaaaaa")
-    head, body = out.split("\n\n", 1)
-    assert " · stt · en · stt fallback · " in head and not body.startswith("[")
-    assert calls["stt"] == 1 and calls["api"] == 1
-
-
-@pytest.mark.asyncio
-async def test_caption_network_error_still_falls_back_to_stt(stubs):
-    calls, state = stubs
-    state["api"] = RuntimeError("down")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("refused", request=request)
-
-    out = await YouTube(build_services(handler, stt_api_key="k")).transcript("me", VID)
-    assert " · stt · en · stt fallback · " in out.split("\n", 1)[0] and calls["stt"] == 1
-
-
-@pytest.mark.asyncio
-async def test_api_fast_path_success_skips_extraction(stubs):
-    calls, state = stubs
-    state["api"] = {"source": "captions", "lang": "en", "note": "", "paras": paragraphs(SPEECH)}
-    yt = YouTube(build_services())
-    out = await yt.transcript("me", WATCH)
-    assert out.startswith(f"{WATCH} · captions · en · ")  # no title: info was never extracted
-    assert calls == {"info": 0, "api": 1, "stt": 0}
-
-
-@pytest.mark.asyncio
-async def test_transcript_cache_serves_timestamp_toggle_and_repeat(stubs):
-    calls, state = stubs
-    state["api"] = RuntimeError("down")
-    handler, hits = caption_server()
-    yt = YouTube(build_services(handler))
     first = await yt.transcript("me", VID)
     second = await yt.transcript("me", VID, timestamps=False)
     third = await yt.transcript("me", f"https://youtu.be/{VID}")
-    assert calls == {"info": 1, "api": 1, "stt": 0} and len(hits) == 1
-    assert "[0:00]" in first and "[0:" not in second and third == first
-    assert yt.services.hosts.get(youtube.API_BLOCK) is None  # a plain failure is not a block
+    head, body = first.split("\n\n", 1)
+    assert head.startswith(f"Never Gonna Give You Up · {WATCH} · stt · en · ")
+    assert "[0:00]" in body and "[0:" not in second and third == first
+    assert calls == {"info": 1, "stt": 1}
+
+
+@pytest.mark.asyncio
+async def test_untimed_stt_returns_clean_paragraphs_without_api_key_for_local(stubs):
+    calls, state = stubs
+    state["stt"] = ("Hello there. " * 80, "parakeet", [])
+    yt = YouTube(build_services(stt_endpoint="http://192.168.1.126:9292/v1", stt_model="parakeet"))
+    out = await yt.transcript("me", VID)
+    head, body = out.split("\n\n", 1)
+    assert " · stt · en · " in head and not body.startswith("[")
+    assert calls == {"info": 1, "stt": 1}
 
 
 @pytest.mark.asyncio
 async def test_long_transcript_pages_through_cursor(stubs):
     calls, state = stubs
-    state["api"] = {"source": "captions", "lang": "en", "note": "",
-                    "paras": paragraphs([(i * 3.0, f"line {i} of a long talk.") for i in range(600)])}
-    services = build_services()
+    long_cues = [(i * 3.0, f"line {i} of a long talk.") for i in range(600)]
+    state["stt"] = (" ".join(t for _, t in long_cues), "parakeet", long_cues)
+    services = build_services(stt_api_key="k")
     out = await YouTube(services).transcript("me", VID, max_chars=500)
     head, body = out.split("\n\n", 1)
     assert "chars 0–" in head and "next: " in head and len(body) <= 500
@@ -277,19 +171,21 @@ async def test_long_transcript_pages_through_cursor(stubs):
         chunk = services.pages.read("me", cursor, 2000)
         pieces.append(chunk.text.split("\n\n", 1)[1])
         cursor = chunk.cursor
-    assert "".join(pieces) == render(state["api"]["paras"], True)
+    assert "".join(pieces) == render(paragraphs(long_cues), True)
 
 
 @pytest.mark.asyncio
-async def test_no_fallback_paths_and_not_configured(stubs):
+async def test_transcript_validation_and_not_configured(stubs):
     calls, state = stubs
-    state["api"] = RuntimeError("down")
-    handler, _ = caption_server(status=404)
-    yt = YouTube(build_services(handler, stt_api_key="k"))
+    # Default OpenRouter endpoint still requires STT_API_KEY
+    with pytest.raises(Fail) as exc:
+        await YouTube(build_services()).transcript("me", VID)
+    assert exc.value.code == NOT_CONFIGURED
+
+    yt = YouTube(build_services(stt_api_key="k"))
     for kwargs, code in [
         (dict(reference="not a video"), INVALID_ARGUMENT),
         (dict(reference=VID, language="en us!"), INVALID_ARGUMENT),
-        (dict(reference=VID, fallback_to_stt=False), UNAVAILABLE),
     ]:
         with pytest.raises(Fail) as exc:
             await yt.transcript("me", **kwargs)
@@ -300,24 +196,14 @@ async def test_no_fallback_paths_and_not_configured(stubs):
     assert exc.value.code == NOT_FOUND
     assert calls["stt"] == 0
 
-    no_key = YouTube(build_services(handler))
-    with pytest.raises(Fail) as exc:
-        await no_key.transcript("me", "ccccccccccc", source="stt")
-    assert exc.value.code == NOT_CONFIGURED
-    state["info"] = make_info()
-    with pytest.raises(Fail) as exc:  # captions failed and STT is not configured: keep the real reason
-        await no_key.transcript("me", VID)
-    assert exc.value.code == UNAVAILABLE and "HTTP 404" in exc.value.message
-    assert calls["stt"] == 0
-
 
 @pytest.mark.asyncio
-async def test_forced_stt_is_cached_and_never_tries_captions(stubs):
+async def test_stt_is_cached_across_timestamp_toggle(stubs):
     calls, state = stubs
     yt = YouTube(build_services(stt_api_key="k"))
-    a = await yt.transcript("me", VID, source="stt")
-    b = await yt.transcript("me", VID, source="stt", timestamps=False)
-    assert calls == {"info": 1, "api": 0, "stt": 1}
+    a = await yt.transcript("me", VID)
+    b = await yt.transcript("me", VID, timestamps=False)
+    assert calls == {"info": 1, "stt": 1}
     assert a.startswith(f"Never Gonna Give You Up · {WATCH} · stt · en · ") and a == b
 
 
@@ -471,13 +357,14 @@ async def test_comments_need_key_and_reference():
 @pytest.mark.asyncio
 async def test_tools_return_plain_text_over_mcp(make_client, stubs):
     calls, state = stubs
-    state["api"] = {"source": "captions", "lang": "en", "note": "", "paras": paragraphs(SPEECH)}
-    async with make_client() as (client, _):
+    state["stt"] = (" ".join(t for _, t in SPEECH), "parakeet", SPEECH)
+    async with make_client(stt_endpoint="http://192.168.1.126:9292/v1", stt_model="parakeet") as (client, _):
         video = await client.call_tool("fetch_youtube_content", {"reference": VID})
         transcript = await client.call_tool("fetch_youtube_transcript", {"reference": VID, "timestamps": False})
         comments = await client.call_tool("fetch_youtube_comments", {"reference": VID}, raise_on_error=False)
     assert video.structured_content is None and video.content[0].text.startswith("Never Gonna Give You Up\n")
     assert transcript.content[0].text.startswith("Never Gonna Give You Up · ")
+    assert " · stt · en · " in transcript.content[0].text.split("\n", 1)[0]
     assert comments.is_error and comments.content[0].text.startswith("ERROR NOT_CONFIGURED: ")
 
 

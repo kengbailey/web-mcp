@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Literal
 
 from fastmcp import Context, FastMCP
-from pydantic import Field
 
 from .common import owner, result, svc, tool
-from .web import DEFAULT_MAX_CHARS, MaxChars
-
-Limit = Annotated[int, Field(ge=1, le=10)]
+from .web import DEFAULT_MAX_CHARS
 
 
 def _youtube():
@@ -30,27 +27,24 @@ def register(mcp: FastMCP) -> None:
         ctx: Context,
         reference: str,
         language: str = "",
-        max_chars: MaxChars = DEFAULT_MAX_CHARS,
-        source: Literal["captions", "stt"] = "captions",
-        fallback_to_stt: bool = True,
+        max_chars: int = DEFAULT_MAX_CHARS,
         timestamps: bool = True,
     ):
-        """Video transcript as timestamped paragraphs. Captions first, speech-to-text if none (slow, up to 5 min); source=stt forces it. language: ISO code, default original."""
+        """Transcribe a YouTube video via speech-to-text (up to 5 min). language: ISO code, default original. Pass next: cursor to read_content."""
         return result(
             await _youtube().transcript(
-                owner(), reference, language, max_chars, source, fallback_to_stt, timestamps,
+                owner(), reference, language, max_chars, timestamps,
                 progress=ctx.report_progress,
             )
         )
 
     @tool(mcp)
     async def fetch_youtube_comments(
-        reference: str = "",
-        limit: Limit = 10,
-        cursor: str = "",
+        reference: str,
+        limit: int = 10,
         order: Literal["relevance", "time"] = "relevance",
         parent_id: str = "",
         query: str = "",
     ):
-        """YouTube comments (needs YOUTUBE_API_KEY). parent_id lists replies; query filters. cursor continues."""
-        return result(await _youtube().comments(owner(), reference, limit, cursor, order, parent_id, query))
+        """YouTube comments (needs YOUTUBE_API_KEY). parent_id lists replies; query filters. Pass more: cursor to read_content."""
+        return result(await _youtube().comments(owner(), reference, limit, "", order, parent_id, query))
