@@ -1,21 +1,18 @@
-"""YouTube: video metadata, transcripts (captions, then speech-to-text) and comments.
+"""YouTube: video metadata, speech-to-text transcripts and comments.
 
-One yt-dlp extraction per video (cached 1 h) feeds metadata (without an API key), json3
-captions, the audio language and STT format selection. Transcripts are cached 24 h as
-paragraphs, so timestamps on/off and paging never refetch.
+One yt-dlp extraction per video (cached 1 h) feeds metadata (without an API key),
+audio language detection and STT format selection. Transcripts are always produced
+via the configured STT endpoint (never YouTube's captions) and cached 24 h as
+paragraphs, so timestamps on/off and paging never re-transcribe.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
 from datetime import datetime
 from typing import Any
-from urllib.parse import urlparse
-
-import httpx
 
 from . import stt
 from .errors import (
@@ -23,9 +20,7 @@ from .errors import (
     NOT_CONFIGURED,
     NOT_FOUND,
     RATE_LIMITED,
-    TOO_LARGE,
     UNAVAILABLE,
-    UPSTREAM_BLOCKED,
     UPSTREAM_ERROR,
     Fail,
     for_status,
@@ -39,16 +34,11 @@ log = logging.getLogger("web_mcp.youtube")
 API_URL = "https://www.googleapis.com/youtube/v3/"
 INFO_TTL = 3600
 TX_TTL = 86400
-API_TIMEOUT = 20.0
-API_BLOCK = "yt:transcript-api"
 COMMENTS = "youtube_comments"
 PAGE_SIZE = 20
-MAX_CAPTION_BYTES = 8 * 1024 * 1024
 COMMENTS_TTL = 300  # same as Reddit
 DESCRIPTION_CHARS = 1500  # long descriptions are mostly links/chapters; rest via cursor
 COMMENT_CHARS = 500
-# Caption failures that STT cannot fix (the audio path needs the same extraction).
-NO_FALLBACK = {INVALID_ARGUMENT, NOT_FOUND, UPSTREAM_BLOCKED, RATE_LIMITED}
 _API_ERRORS = {
     "commentsDisabled": (UNAVAILABLE, "comments are disabled for this video"),
     "quotaExceeded": (RATE_LIMITED, "YouTube API quota exceeded"),
@@ -82,10 +72,10 @@ def _key(word: str) -> str:
 
 
 def paragraphs(fragments: list[tuple[float, str]], soft: float = 45, hard: float = 60) -> list[list]:
-    """Merge caption fragments into ~45–60 s paragraphs: ``[[start, text], ...]``.
+    """Merge timed segments into ~45–60 s paragraphs: ``[[start, text], ...]``.
 
-    Drops noise tags and adjacent/rolling repeats (a fragment that restates the tail of
-    the previous text), and breaks at a sentence end once ``soft`` seconds have passed.
+    Drops noise tags and adjacent/rolling repeats, and breaks at a sentence end once
+    ``soft`` seconds have passed.
     """
     out: list[list] = []
     words: list[str] = []  # current paragraph
@@ -147,65 +137,13 @@ def render(paras: list[list], timestamps: bool) -> str:
     )
 
 
-def parse_json3(raw: dict) -> list[tuple[float, str]]:
-    out = []
-    for event in raw.get("events") or []:
-        text = "".join(seg.get("utf8", "") for seg in event.get("segs") or [])
-        if text.strip():
-            out.append((event.get("tStartMs", 0) / 1000, text))
-    return out
-
-
-# ---- language / track selection ---------------------------------------------------------
-
-def _base(code: str) -> str:
-    return re.split(r"[-_]", code.lower())[0]
-
-
-def _match(codes: Any, want: str) -> str | None:
-    """Exact code, else case-insensitive, else same base language (``en`` ~ ``en-US``)."""
-    codes = list(codes)
-    if want in codes:
-        return want
-    lower = want.lower()
-    return next((c for c in codes if c.lower() == lower), None) or next(
-        (c for c in codes if _base(c) == _base(want)), None
-    )
-
-
-def pick_track(info: dict, lang: str) -> tuple[str, str, str, bool] | None:
-    """json3 track for ``lang`` (or the original language): (url, source, code, translated)."""
-    subs = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "live_chat"}
-    auto = info.get("automatic_captions") or {}
-    orig = stt.audio_language(info)
-    want = lang or orig
-    choice = None
-    if want:
-        if code := _match(subs, want):
-            choice = (subs, code, "captions")
-        elif code := f"{want}-orig" if f"{want}-orig" in auto else _match(auto, want):
-            choice = (auto, code, "auto-captions")
-    if not choice and not lang and subs:
-        choice = (subs, next(iter(subs)), "captions")
-    if not choice:
-        return None
-    table, code, source = choice
-    track = next((t for t in table[code] if t.get("ext") == "json3" and t.get("url")), None)
-    if not track:
-        return None
-    code = code.removesuffix("-orig")
-    translated = source == "auto-captions" and bool(orig) and _base(code) != orig
-    return track["url"], source, code, translated
-
-
 # ---- blocking helpers (run in threads; tests stub these) --------------------------------
 
 def _slim(info: dict) -> dict:
-    """Keep json3 caption tracks only and drop bulky fields nothing here uses."""
-    for key in ("subtitles", "automatic_captions"):
-        tables = (info.get(key) or {}).items()
-        json3 = {lang: [t for t in tracks if t.get("ext") == "json3"] for lang, tracks in tables}
-        info[key] = {lang: tracks for lang, tracks in json3.items() if tracks}
+    """Drop bulky caption track payloads and unused fields, keeping only -orig language keys."""
+    auto = info.get("automatic_captions") or {}
+    info["automatic_captions"] = {k: [] for k in auto if k.endswith("-orig")}
+    info.pop("subtitles", None)
     for key in ("thumbnails", "heatmap"):
         info.pop(key, None)
     return info
@@ -222,69 +160,6 @@ def extract_info(ident: str, proxy: str | None) -> dict:
     except yt_dlp.utils.DownloadError as exc:
         raise stt.ytdlp_fail(exc, "YouTube extraction") from None
     return _slim(info)
-
-
-def _session() -> Any:
-    import requests
-
-    class Session(requests.Session):
-        def request(self, *args: Any, **kwargs: Any) -> Any:
-            kwargs.setdefault("timeout", 10)
-            return super().request(*args, **kwargs)
-
-    return Session()
-
-
-def _pick_api(listing: Any, lang: str) -> tuple[Any, bool]:
-    """(transcript, translated): requested language, else the original (manual first)."""
-    manual = {t.language_code: t for t in listing if not t.is_generated}
-    generated = {t.language_code: t for t in listing if t.is_generated}
-    if lang:
-        for pool in (manual, generated):
-            if code := _match(pool, lang):
-                return pool[code], False
-        for transcript in listing:
-            codes = [x.language_code for x in transcript.translation_languages]
-            if code := _match(codes, lang):
-                return transcript.translate(code), True
-        return None, False
-    if generated:  # the ASR track is in the original audio language
-        orig = next(iter(generated))
-        code = _match(manual, orig)
-        return (manual[code] if code else generated[orig]), False
-    return next(iter(manual.values()), None), False
-
-
-def fetch_api_transcript(ident: str, lang: str, proxy: str | None) -> dict | None:
-    """youtube-transcript-api fast path (3 HTTP calls, no JS). None when no track fits."""
-    from youtube_transcript_api import YouTubeTranscriptApi
-    from youtube_transcript_api.proxies import GenericProxyConfig
-
-    api = YouTubeTranscriptApi(
-        proxy_config=GenericProxyConfig(http_url=proxy, https_url=proxy) if proxy else None,
-        http_client=_session(),
-    )
-    transcript, translated = _pick_api(api.list(ident), lang)
-    if transcript is None:
-        return None
-    fetched = transcript.fetch()
-    paras = paragraphs([(s.start, s.text) for s in fetched])
-    if not paras:
-        return None
-    return {
-        "source": "auto-captions" if fetched.is_generated else "captions",
-        "lang": fetched.language_code,
-        "note": "translated" if translated else "",
-        "paras": paras,
-    }
-
-
-def _blocked(exc: BaseException) -> bool:
-    try:
-        from youtube_transcript_api import RequestBlocked
-    except ImportError:  # pragma: no cover
-        return False
-    return isinstance(exc, RequestBlocked)
 
 
 # ---- misc ---------------------------------------------------------------------------------
@@ -328,7 +203,7 @@ class YouTube:
         if not key:
             raise Fail(NOT_CONFIGURED, "YOUTUBE_API_KEY is required")
         # The Data API is keyed and never bot-checked, so it skips YOUTUBE_PROXY_URL ("api"
-        # route); only page/caption/audio traffic needs the proxy.
+        # route); only page/audio traffic needs the proxy.
         response = await self.services.net.client("api").get(
             API_URL + endpoint, params=params, headers={"x-goog-api-key": key}, timeout=15
         )
@@ -413,56 +288,10 @@ class YouTube:
         )
         return block(head, inline + (f" {suffix}" if suffix else ""))
 
-    # -- transcript --
-
-    async def _captions(self, ident: str, lang: str) -> dict:
-        hosts = self.services.hosts
-        if hosts.get(API_BLOCK) != "blocked":
-            proxy = self.settings.youtube_proxy_url
-            try:
-                found = await asyncio.wait_for(
-                    self.services.run("yt", fetch_api_transcript, ident, lang, proxy), API_TIMEOUT
-                )
-            except Exception as exc:  # noqa: BLE001 - any fast-path failure falls through
-                if _blocked(exc):
-                    hosts.set(API_BLOCK, "blocked", 3600)
-                log.info("transcript-api failed for %s: %s", ident, type(exc).__name__)
-                found = None
-            if found:
-                return found
-        return await self._json3(ident, lang)
-
-    async def _json3(self, ident: str, lang: str) -> dict:
-        info = await self.info(ident)
-        pick = pick_track(info, lang)
-        if pick is None:
-            raise Fail(UNAVAILABLE, f"no captions{' in ' + lang if lang else ''} for this video")
-        url, source, code, translated = pick
-        host = (urlparse(url).hostname or "").lower()
-        if not url.startswith("https://") or not (host == "youtube.com" or host.endswith(".youtube.com")):
-            raise Fail(UNAVAILABLE, "unexpected caption URL")
-        body = bytearray()
-        try:  # any failure here is a caption failure, so STT fallback still applies
-            async with self.services.net.client("youtube").stream("GET", url, timeout=15) as response:
-                if response.status_code != 200:
-                    raise Fail(UNAVAILABLE, f"caption download returned HTTP {response.status_code}")
-                async for part in response.aiter_bytes():
-                    body += part
-                    if len(body) > MAX_CAPTION_BYTES:
-                        raise Fail(TOO_LARGE, "caption file is too large")
-        except httpx.HTTPError:
-            raise Fail(UNAVAILABLE, "caption download failed") from None
-        try:
-            raw = json.loads(bytes(body))
-        except ValueError:
-            raise Fail(UNAVAILABLE, "caption track is not valid json3") from None
-        paras = paragraphs(parse_json3(raw))
-        if not paras:
-            raise Fail(UNAVAILABLE, "caption track is empty")
-        return {"source": source, "lang": code, "note": "translated" if translated else "", "paras": paras}
+    # -- transcript (STT only) --
 
     async def _stt(self, ident: str, lang: str, progress: stt.Progress) -> dict:
-        if not self.settings.stt_api_key:
+        if stt.needs_api_key(self.settings.stt_endpoint) and not self.settings.stt_api_key:
             raise Fail(NOT_CONFIGURED, "STT_API_KEY is required for speech-to-text")
         info = await self.info(ident)
         text, model, cues = await stt.transcribe(self.services, info, lang, progress)
@@ -471,7 +300,7 @@ class YouTube:
             "source": "stt",
             "lang": stt.audio_language(info, lang),
             "note": "",
-            # Timed segments merge like captions ([m:ss] paragraphs); untimed text is chunked.
+            # Timed segments merge into [m:ss] paragraphs; untimed text is chunked into paragraphs.
             "paras": paragraphs(cues) if cues else [[None, p] for p in stt_paragraphs(text)],
         }
 
@@ -481,41 +310,23 @@ class YouTube:
         reference: str,
         language: str = "",
         max_chars: int = 8000,
-        source: str = "captions",
-        fallback_to_stt: bool = True,
         timestamps: bool = True,
         progress: stt.Progress = None,
     ) -> str:
         ident = video_id(reference)
         lang = _language(language)
-        if source not in ("captions", "stt"):
-            raise Fail(INVALID_ARGUMENT, "source must be captions or stt")
         tag = lang or "auto"
-        cache = self.services.cache
-        record, fallback = None, False
-        if source == "captions":
-            try:
-                record = await cache.get_or_load(
-                    f"yt:tx:{ident}:{tag}:captions", TX_TTL, lambda: self._captions(ident, lang)
-                )
-            except Fail as exc:
-                if not fallback_to_stt or exc.code in NO_FALLBACK or not self.settings.stt_api_key:
-                    raise
-                log.info("captions failed for %s (%s); falling back to STT", ident, exc.code)
-                fallback = True
-        if record is None:
-            record = await cache.get_or_load(
-                f"yt:tx:{ident}:{tag}:stt", TX_TTL, lambda: self._stt(ident, lang, progress)
-            )
-        kind = "stt" if record["source"] == "stt" else "captions"
+        record = await self.services.cache.get_or_load(
+            f"yt:tx:{ident}:{tag}:stt", TX_TTL, lambda: self._stt(ident, lang, progress)
+        )
         doc = Doc(
             url=watch_url(ident),
             source=record["source"],
             text=render(record["paras"], timestamps),
             title=self._title(ident),
-            note=join(record["lang"], record["note"], "stt fallback" if fallback else ""),
+            note=join(record["lang"], record["note"]),
         )
-        key = f"yt:doc:{ident}:{tag}:{kind}:{int(bool(timestamps))}"
+        key = f"yt:doc:{ident}:{tag}:stt:{int(bool(timestamps))}"
         pages = self.services.pages
         pages.store(key, doc)
         budget = max(500, min(int(max_chars or self.settings.default_max_chars), 20000))
@@ -535,6 +346,10 @@ class YouTube:
             line += f" (↳ {n} {'reply' if n == 1 else 'replies'})"
         return line
 
+    async def next_page(self, owner: str, cursor: str) -> str:
+        saved = self.services.cursors.get(owner, cursor, COMMENTS)
+        return await self.comments(owner, limit=saved.get("limit", 10), cursor=cursor)
+
     async def comments(
         self,
         owner: str,
@@ -551,7 +366,7 @@ class YouTube:
         cursors = self.services.cursors
         if cursor:
             saved = cursors.get(owner, cursor, COMMENTS)
-            state = {**saved, "pending": list(saved["pending"])}  # old cursor stays replayable
+            state = {**saved, "pending": list(saved["pending"]), "limit": limit}  # old cursor stays replayable
         else:
             params: dict = {"part": "snippet", "maxResults": PAGE_SIZE, "textFormat": "plainText"}
             if parent_id:
@@ -571,7 +386,7 @@ class YouTube:
                 if query.strip():
                     params["searchTerms"] = query.strip()[:200]
             state = {"endpoint": endpoint, "params": params, "next": "", "pending": [], "video": ident,
-                     "label": label}
+                     "label": label, "limit": limit}
         pending = state["pending"]
         for _ in range(2):  # top up from at most two upstream pages per call
             if len(pending) >= limit or state["next"] is None:

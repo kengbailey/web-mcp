@@ -257,11 +257,27 @@ async def test_live_openrouter_parakeet_transcribes_a_short_video(request):
             pytest.skip("STT endpoint unreachable")
         if probe.status_code != 200:
             pytest.skip(f"STT key rejected (HTTP {probe.status_code})")
-        out = await YouTube(services).transcript("anon", "jNQXAC9IVRw", source="stt")
+        out = await YouTube(services).transcript("anon", "jNQXAC9IVRw")
         head, _, body = out.partition("\n\n")
         assert " · stt" in head and "elephant" in body.lower()
     finally:
         await services.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_stt_endpoint_works_without_api_key_and_reads_timing(monkeypatch):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"text": "Local parakeet text.", "timing": {"wall_ms": 80, "audio_duration_ms": 4200}})
+
+    monkeypatch.setattr(stt, "download", fake_download(".webm"))
+    services = build_services(handler, stt_endpoint="http://192.168.1.126:9292/v1", stt_model="parakeet", stt_fallback_model="parakeet")
+    text, model, cues = await stt.transcribe(services, {"language": "ja", "duration": 60}, "", None)
+    assert (text, model, cues) == ("Local parakeet text.", "parakeet", [])
+    assert "authorization" not in seen[0].headers
+    assert str(seen[0].url) == "http://192.168.1.126:9292/v1/audio/transcriptions"
 
 
 @pytest.mark.asyncio
