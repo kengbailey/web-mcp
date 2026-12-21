@@ -59,15 +59,16 @@ class Exa:
         start_published_date: str = "",
         end_published_date: str = "",
     ) -> str:
-        _check_limit(limit)
+        limit = _clamp_limit(limit)
         if cursor:
-            return self._page(owner, WEB, *self.services.cursors.get(owner, cursor, WEB), limit)
+            rows, start, _ = self.services.cursors.get(owner, cursor, WEB)
+            return self._page(owner, WEB, rows, start, limit)
         payload = _payload(query, self.services.settings.exa_search_type)
         for name, domains in (("includeDomains", include_domains), ("excludeDomains", exclude_domains)):
             if clean := _domains(domains):
                 payload[name] = clean
-        start = _date(start_published_date, "start_published_date")
-        end = _date(end_published_date, "end_published_date")
+        start = _date(start_published_date, "start_published_date", end=False)
+        end = _date(end_published_date, "end_published_date", end=True)
         if start and end and start > end:
             raise Fail(INVALID_ARGUMENT, "start_published_date must not follow end_published_date")
         if start:
@@ -77,11 +78,16 @@ class Exa:
         return self._page(owner, WEB, await self._rows(payload, video=False), 0, limit)
 
     async def videos(self, owner: str, query: str, limit: int = 5, cursor: str = "") -> str:
-        _check_limit(limit)
+        limit = _clamp_limit(limit)
         if cursor:
-            return self._page(owner, VIDEO, *self.services.cursors.get(owner, cursor, VIDEO), limit)
+            rows, start, _ = self.services.cursors.get(owner, cursor, VIDEO)
+            return self._page(owner, VIDEO, rows, start, limit)
         payload = _payload(query, self.services.settings.exa_search_type) | {"includeDomains": VIDEO_DOMAINS}
         return self._page(owner, VIDEO, await self._rows(payload, video=True), 0, limit)
+
+    def next_page(self, owner: str, cursor: str, kind: str) -> str:
+        rows, start, saved_limit = self.services.cursors.get(owner, cursor, kind)
+        return self._page(owner, kind, rows, start, saved_limit)
 
     def _page(self, owner: str, kind: str, rows: tuple[Row, ...], start: int, limit: int) -> str:
         end = min(start + limit, len(rows))
@@ -94,7 +100,7 @@ class Exa:
         if not lines:
             return "no results"
         if end < len(rows):
-            lines.append(more(self.services.cursors.put(owner, kind, (rows, end))))
+            lines.append(more(self.services.cursors.put(owner, kind, (rows, end, limit))))
         return "\n".join(lines)
 
     async def _rows(self, payload: dict, video: bool) -> tuple[Row, ...]:
@@ -146,9 +152,10 @@ def _status(status: int) -> Fail:
     return Fail(UPSTREAM_ERROR, f"Exa returned HTTP {status}")
 
 
-def _check_limit(limit: int) -> None:
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
-        raise Fail(INVALID_ARGUMENT, "limit must be 1–10")
+def _clamp_limit(limit: int) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise Fail(INVALID_ARGUMENT, "limit must be an integer")
+    return max(1, min(limit, 10))
 
 
 def _payload(query: str, search_type: str = "fast") -> dict[str, Any]:
@@ -179,16 +186,24 @@ def _domains(domains: Iterable[str] | str | None) -> list[str]:
     return sorted(clean)
 
 
-def _date(value: str | None, name: str) -> datetime | None:
+def _date(value: str | None, name: str, *, end: bool = False) -> datetime | None:
     value = (value or "").strip()
     if not value:
         return None
+    if _DATE.fullmatch(value):
+        try:
+            year, month, day = (int(part) for part in value.split("-"))
+            if end:
+                return datetime(year, month, day, 23, 59, 59, 999000, tzinfo=timezone.utc)
+            return datetime(year, month, day, 0, 0, 0, tzinfo=timezone.utc)
+        except ValueError:
+            raise Fail(INVALID_ARGUMENT, f"{name} is not a valid date") from None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        parsed = None
-    if parsed is None or parsed.tzinfo is None:
-        raise Fail(INVALID_ARGUMENT, f"{name} must be ISO-8601 with timezone, e.g. 2026-01-01T00:00:00Z")
+        raise Fail(INVALID_ARGUMENT, f"{name} must be ISO-8601, e.g. 2026-01-01 or 2026-01-01T00:00:00Z") from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
 
 

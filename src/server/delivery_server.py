@@ -18,8 +18,8 @@ from .middleware import NoOutputSchemas
 from .tools import reddit, search, web, youtube
 
 INSTRUCTIONS = (
-    "Web research tools. Results are compact text. Long text ends with 'next: <cursor>'; "
-    "pass it to read_content. Listings end with 'more: <cursor>'; pass it back to the same tool."
+    "Web research tools. Results are compact text. Any 'next: <cursor>', 'next page: <cursor>', "
+    "or 'more: <cursor>' continues via read_content(cursor)."
 )
 
 

@@ -14,7 +14,7 @@ from .errors import CURSOR_EXPIRED, INVALID_ARGUMENT, Fail
 from .text import SEP, clip, join, num
 
 CONTENT = "content"
-DOC_TTL = 900
+DOC_TTL = 3600
 
 
 @dataclass

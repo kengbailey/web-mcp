@@ -602,9 +602,15 @@ class Reddit:
         shown, rest, n = rows[:limit], rows[limit:], state["n"]
         lines = [_post_line(i, p) for i, p in enumerate(shown, n + 1)] or ["no posts"]
         if rest or after:
-            nxt_state = {**state, "rows": tuple(rest), "after": after, "fetched": True, "seen": frozenset(seen), "n": n + len(shown)}
+            nxt_state = {**state, "rows": tuple(rest), "after": after, "fetched": True, "seen": frozenset(seen), "n": n + len(shown), "limit": limit}
             lines.append(more(self.s.cursors.put(owner, state["kind"], nxt_state)))
         return "\n".join(lines)
+
+    async def next_page(self, owner: str, cursor: str, kind: str) -> str:
+        state = self.s.cursors.get(owner, cursor, kind)
+        if kind == COMMENTS:
+            return await self.comments(owner, "", state.get("limit", 10), cursor, "top", "")
+        return await self._list(owner, state, state.get("limit", 5))
 
     # --- post and subreddit -----------------------------------------------------------------
 
@@ -759,6 +765,6 @@ class Reddit:
             lines = [join(state["post"], state["sort"], f"thread {focus}" if focus else "", f"{span} of {num(state['total'])} comments")]
             lines += [self._line(owner, c) for c in shown]
         if rest or stubs:
-            nxt = {**state, "rows": tuple(rest), "stubs": tuple(stubs), "seen": frozenset(seen), "asked": frozenset(asked), "n": n + len(shown)}
+            nxt = {**state, "rows": tuple(rest), "stubs": tuple(stubs), "seen": frozenset(seen), "asked": frozenset(asked), "n": n + len(shown), "limit": limit}
             lines.append(more(self.s.cursors.put(owner, COMMENTS, nxt)))
         return "\n".join(lines)
