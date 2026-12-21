@@ -28,6 +28,8 @@ QUOTE_CHARS = 200
 _HTML_TAG = re.compile(r"<html\b[^>]*>", re.I)
 _XF_ID = re.compile(r"""\sid\s*=\s*["']?XF["'\s>]""")
 _THREAD_TEMPLATE = re.compile(r"""\bdata-template\s*=\s*["']?thread_view""")
+_LISTING_TEMPLATE = re.compile(r"""\bdata-template\s*=\s*["']?(?:forum_view|category_view|forum_list)""")
+_THREAD_TAIL = re.compile(r"/(?:unread|latest)/?$")
 _URL_PAGE = re.compile(r"/page-(\d+)(?=[/?#&]|$)")
 _BASE_TAIL = re.compile(r"(?:page-\d+|post-\d+|unread|latest)/?$")
 _POST_NO = re.compile(r"^#\s*([\d,.]+)$")
@@ -44,13 +46,154 @@ _MD_PLAIN = MarkdownConverter(strip=["a", "img"], **_MD_OPTS)
 _MD_LINKS = MarkdownConverter(strip=["img"], **_MD_OPTS)
 
 
+def _html_tag(html: str) -> str:
+    match = _HTML_TAG.search(html[:20000])
+    return match.group(0) if match else ""
+
+
 def is_thread(html: str) -> bool:
     """Cheap check: is this a rendered XenForo 2 thread page (``<html id="XF" data-template="thread_view…">``)?"""
-    match = _HTML_TAG.search(html[:20000])
-    if not match:
-        return False
-    tag = match.group(0)
-    return bool(_XF_ID.search(tag) and _THREAD_TEMPLATE.search(tag))
+    tag = _html_tag(html)
+    return bool(tag and _XF_ID.search(tag) and _THREAD_TEMPLATE.search(tag))
+
+
+def is_listing(html: str) -> bool:
+    """Cheap check: is this a rendered XenForo 2 forum/category listing page?"""
+    tag = _html_tag(html)
+    return bool(tag and _XF_ID.search(tag) and _LISTING_TEMPLATE.search(tag))
+
+
+def parse(html: str, url: str, links: bool = False) -> Doc | None:
+    """Parse a XenForo 2 thread, forum, or category page; None if not XenForo or empty."""
+    if is_thread(html):
+        return parse_thread(html, url, links)
+    if is_listing(html):
+        return parse_listing(html, url)
+    return None
+
+
+def parse_listing(html: str, url: str) -> Doc | None:
+    """Parse a XenForo 2 forum (/f/…) or category (/c/…) listing into compact rows with URLs."""
+    try:
+        root = lxml_html.document_fromstring(html)
+    except (etree.ParserError, ValueError):
+        return None
+
+    scope = _first(root, f"//div[{_has('p-body-pageContent')}]")
+    if scope is None:
+        scope = _first(root, f"//div[{_has('p-body-main')}]")
+    if scope is None:
+        scope = root
+
+    subforums: list[str] = []
+    seen_nodes: set[str] = set()
+    for node in scope.xpath(f".//*[{_has('node--forum')} or {_has('node--category')}]"):
+        link = _first(node, f".//h3[{_has('node-title')}]//a[@href]")
+        if link is None:
+            continue
+        href = urljoin(url, (link.get("href") or "").strip())
+        name = oneline(link.text_content())
+        if not name or not href or href in seen_nodes:
+            continue
+        seen_nodes.add(href)
+        stats = [
+            oneline(dd.text_content())
+            for dd in node.xpath(f".//*[{_has('node-meta')}]//dd")
+            if oneline(dd.text_content()) and oneline(dd.text_content()) != "–"
+        ]
+        meta = ""
+        if len(stats) >= 2:
+            meta = f"{stats[0]} threads{SEP}{stats[1]} msgs"
+        elif stats:
+            meta = f"{stats[0]} threads"
+        desc_el = _first(node, f".//*[{_has('node-description')}]")
+        desc = trunc(desc_el.text_content(), 120) if desc_el is not None else ""
+        row = f"- {name} — {href}" + (f"{SEP}{meta}" if meta else "")
+        if desc:
+            row += f"\n  {desc}"
+        subforums.append(row)
+
+    threads: list[str] = []
+    seen_threads: set[str] = set()
+    for item in scope.xpath(f".//*[{_has('structItem--thread')}]"):
+        title_box = _first(item, f".//*[{_has('structItem-title')}]")
+        if title_box is None:
+            continue
+        link = None
+        prefixes: list[str] = []
+        for a in title_box.xpath(".//a[@href]"):
+            href_raw = (a.get("href") or "").strip()
+            text = oneline(a.text_content())
+            if not text:
+                continue
+            if "prefix_id=" in href_raw or "labelLink" in (a.get("class") or ""):
+                prefixes.append(text)
+            elif link is None and ("/t/" in href_raw or "/threads/" in href_raw or a.get("data-tp-primary")):
+                link = a
+        if link is None:
+            continue
+        href = _THREAD_TAIL.sub("/", urljoin(url, (link.get("href") or "").strip()))
+        title = oneline(link.text_content())
+        if not title or href in seen_threads:
+            continue
+        seen_threads.add(href)
+        for span in title_box.xpath(f".//span[{_has('label')}]"):
+            lbl = oneline(span.text_content())
+            if lbl and lbl not in prefixes:
+                prefixes.append(lbl)
+        pinned = bool(item.xpath(f".//*[{_has('structItem-status--sticky')}]"))
+        tag_parts = (["Pinned"] if pinned else []) + prefixes
+        tag_str = " ".join(f"[{p}]" for p in tag_parts)
+        author_el = _first(item, f".//*[{_has('structItem-minor')}]//*[{_has('username')}]")
+        author = oneline(author_el.text_content()) if author_el is not None else ""
+        date = ""
+        stamp = _first(item, f".//*[{_has('structItem-startDate')}]//time[@datetime]")
+        if stamp is not None:
+            m = _DATE.match((stamp.get("datetime") or "").strip())
+            if m:
+                date = m.group(0)
+        stats = [
+            oneline(dd.text_content())
+            for dd in item.xpath(f".//*[{_has('structItem-cell--meta')}]//dd")
+            if oneline(dd.text_content()) and oneline(dd.text_content()) != "–"
+        ]
+        stat_parts = []
+        if len(stats) >= 1:
+            stat_parts.append(f"{stats[0]} replies")
+        if len(stats) >= 2:
+            stat_parts.append(f"{stats[1]} views")
+        head = f"{tag_str} {title}" if tag_str else title
+        tail = SEP.join(p for p in (author, date, *stat_parts) if p)
+        threads.append(f"- {head} — {href}" + (f"{SEP}{tail}" if tail else ""))
+
+    if not subforums and not threads:
+        return None
+
+    sections: list[str] = []
+    if subforums and threads:
+        sections.append("## Subforums\n" + "\n".join(subforums))
+        sections.append("## Threads\n" + "\n".join(threads))
+    elif subforums:
+        sections.append("\n".join(subforums))
+    else:
+        sections.append("\n".join(threads))
+
+    current, last = _pages(root, url)
+    counts = []
+    if subforums:
+        counts.append(f"{len(subforums)} subforums")
+    if threads:
+        counts.append(f"{len(threads)} threads")
+    page_note = f"forum page {current}/{last}" if (threads or last > 1) else "category"
+    note = SEP.join([page_note, *counts])
+    return Doc(
+        url=url,
+        source=SOURCE,
+        text="\n\n".join(sections),
+        title=_title(root),
+        note=note,
+        next_url=_next_url(root, url, current) if current < last else "",
+    )
 
 
 def parse_thread(html: str, url: str, links: bool = False) -> Doc | None:
@@ -378,4 +521,4 @@ def _alt(alt: str | None) -> str:
     return trunc(alt, 120)
 
 
-__all__ = ["is_thread", "parse_thread"]
+__all__ = ["is_listing", "is_thread", "parse", "parse_listing", "parse_thread"]

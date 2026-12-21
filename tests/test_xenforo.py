@@ -300,3 +300,51 @@ def test_unattributed_quote_box_keeps_full_content():
     doc = parse_thread(html, "https://forum.example/t/x.1/")
     assert "8. Step 8" in doc.text and "Click to expand" not in doc.text
     assert "**INSTRUCTIONS**" in doc.text and "****" not in doc.text
+
+
+def test_parse_forum_and_category_listings():
+    from src.core.sites.xenforo import is_listing, parse, parse_listing
+
+    forum_html = (
+        '<html id="XF" data-template="forum_view"><body>'
+        '<nav class="p-nav"><div class="node--forum"><h3 class="node-title"><a href="/f/nav-noise.1/">Nav Noise</a></h3></div></nav>'
+        '<div class="p-body-pageContent">'
+        '<h1 class="p-title-value">Google Pixel Fold</h1>'
+        '<div class="node node--forum"><h3 class="node-title"><a href="/f/pixel-fold-roms.12750/">ROMs &amp; Kernels</a></h3>'
+        '<div class="node-description">Custom ROMs for felix.</div>'
+        '<div class="node-meta"><dl><dd>42</dd></dl><dl><dd>1.2K</dd></dl></div></div>'
+        '<div class="structItem structItem--thread">'
+        '<div class="structItem-title">'
+        '<a class="labelLink" href="/f/google-pixel-fold.12747/?prefix_id=35"><span class="label">Question</span></a> '
+        '<a href="/t/ubuntu-touch-felix.4811353/unread" data-tp-primary="on">Ubuntu Touch for Pixel Fold</a>'
+        '</div>'
+        '<ul class="structItem-statuses"><li class="structItem-status structItem-status--sticky">Sticky</li></ul>'
+        '<div class="structItem-minor"><a class="username">POPkiller</a>'
+        '<span class="structItem-startDate"><time datetime="2026-12-03T23:16:39+0000"></time></span></div>'
+        '<div class="structItem-cell--meta"><dl><dd>4</dd></dl><dl><dd>318</dd></dl></div>'
+        '</div>'
+        '<ul class="pageNav-main"><li class="pageNav-page pageNav-page--current"><a>1</a></li>'
+        '<li class="pageNav-page"><a>9</a></li></ul>'
+        '<a class="pageNav-jump--next" href="/f/google-pixel-fold.12747/page-2">Next</a>'
+        '</div></body></html>'
+    )
+    assert is_listing(forum_html)
+    doc = parse(forum_html, "https://xdaforums.com/f/google-pixel-fold.12747/")
+    assert doc is not None and doc.source == "xenforo" and doc.title == "Google Pixel Fold"
+    assert doc.note == "forum page 1/9 · 1 subforums · 1 threads"
+    assert doc.next_url == "https://xdaforums.com/f/google-pixel-fold.12747/page-2"
+    assert "Nav Noise" not in doc.text
+    assert "## Subforums" in doc.text and "ROMs & Kernels — https://xdaforums.com/f/pixel-fold-roms.12750/ · 42 threads · 1.2K msgs" in doc.text
+    assert "## Threads" in doc.text
+    assert "- [Pinned] [Question] Ubuntu Touch for Pixel Fold — https://xdaforums.com/t/ubuntu-touch-felix.4811353/ · POPkiller · 2026-12-03 · 4 replies · 318 views" in doc.text
+
+    cat_html = (
+        '<html id="XF" data-template="category_view"><body><div class="p-body-pageContent">'
+        '<h1 class="p-title-value">Samsung</h1>'
+        '<div class="node node--forum"><h3 class="node-title"><a href="/f/samsung-galaxy-z-fold8.13000/">Samsung Galaxy Z Fold8</a></h3>'
+        '<div class="node-meta"><dl><dd>23</dd></dl><dl><dd>195</dd></dl></div></div>'
+        '</div></body></html>'
+    )
+    cat = parse_listing(cat_html, "https://xdaforums.com/c/samsung.11975/")
+    assert cat is not None and cat.title == "Samsung" and cat.note == "category · 1 subforums" and cat.next_url == ""
+    assert "- Samsung Galaxy Z Fold8 — https://xdaforums.com/f/samsung-galaxy-z-fold8.13000/ · 23 threads · 195 msgs" in cat.text
